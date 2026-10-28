@@ -78,6 +78,8 @@ struct ContentView: View {
             Toggle(isOn: $reframeOn) { Label("Reframe to 16:9", systemImage: "rectangle.ratio.16.to.9") }
                 .disabled(queue.isRunning)
         }
+        // Switches on every device — the Mac would otherwise draw checkboxes. His "yes make them switches", 2026-10-28.
+        .toggleStyle(.switch)
         .font(.appHeadline)
         .fixedSize()
         .frame(maxWidth: .infinity)

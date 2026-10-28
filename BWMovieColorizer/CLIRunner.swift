@@ -14,10 +14,13 @@
 // REM  --preview      makes the Preview pictures too, as the app does with Preview on (that path crashed once, 2026-10-28).
 // REM  --piece        piece length in seconds of film (default 60), to test joins on a short clip.
 // REM  --stop-at 0.5  stops half way, then starts a NEW job from the pieces kept — the resume path, end to end.
+// REM  --strength N --contrast N --brightness N   the color sliders, each −1…1 (0 = Normal).
+// REM  --samples FOLDER   writes the three sample frames ColorAdjustView shows, as PNGs, painted with those sliders.
 //
 
 #if os(macOS)
 import Foundation
+import ImageIO
 
 enum CLIRunner {
     static func runIfRequested() {
@@ -29,9 +32,11 @@ enum CLIRunner {
         let reframe = args.contains("--reframe"), preview = args.contains("--preview")
         let stopAt = value("--stop-at")
         let started = Date()
+        let adjust = ColorAdjustments(strength: value("--strength") ?? 0, contrast: value("--contrast") ?? 0,
+                                      brightness: value("--brightness") ?? 0)
 
         func makeJob(_ pieces: [Piece], _ top: Int?) -> MovieJob {
-            let job = MovieJob(source: source, workFolder: work, reframe: reframe, pieces: pieces, cropTop: top)
+            let job = MovieJob(source: source, workFolder: work, reframe: reframe, adjustments: adjust, pieces: pieces, cropTop: top)
             if let piece = value("--piece") { job.pieceLength = piece }
             job.wantsPreview = { preview }
             return job
@@ -42,6 +47,19 @@ enum CLIRunner {
         Task.detached {
             do {
                 let colorizer = try Colorizer()
+                if let at = args.firstIndex(of: "--samples"), args.count > at + 1 {
+                    let folder = URL(fileURLWithPath: args[at + 1])
+                    let samples = try await ColorSamples.load(source, colorizer: colorizer)
+                    for (i, image) in ColorSamples.render(samples, adjust).enumerated() {
+                        let url = folder.appendingPathComponent("sample-\(i + 1).png") as CFURL
+                        guard let file = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil) else { continue }
+                        CGImageDestinationAddImage(file, image, nil)
+                        CGImageDestinationFinalize(file)
+                    }
+                    print("SAMPLES: \(samples.count) written to \(folder.path)")
+                    done.signal()
+                    return
+                }
                 var job = makeJob([], nil)
                 var previews = 0
                 job.onProgress = { p in

@@ -46,6 +46,8 @@ struct QueueItem: Codable, Identifiable, Equatable {
     var cropTop: Int?
     /// Reframe as it was when this video started — kept for the rest of it, so a resumed movie is all one shape.
     var reframe: Bool?
+    /// The color sliders chosen for this video (ColorAdjustView); nil is Normal. Fixed once it starts, like Reframe.
+    var colors: ColorAdjustments?
 
     var colorizedName: String {
         let url = URL(fileURLWithPath: name)
@@ -113,8 +115,10 @@ final class QueueStore {
 
     // MARK: Adding
 
-    /// Adds the picked videos, or every video in a picked folder.
-    func add(_ urls: [URL]) {
+    /// Adds the picked videos, or every video in a picked folder. Returns the ones newly in the queue.
+    @discardableResult
+    func add(_ urls: [URL]) -> [UUID] {
+        let before = Set(items.map(\.id))
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -135,6 +139,7 @@ final class QueueStore {
             }
         }
         save()
+        return items.map(\.id).filter { !before.contains($0) }
     }
 
     private func append(_ item: QueueItem) {
@@ -159,6 +164,21 @@ final class QueueStore {
     private func removePieces(_ pieces: [Piece]?) {
         for piece in pieces ?? [] { try? FileManager.default.removeItem(at: Self.workFolder.appendingPathComponent(piece.file)) }
     }
+
+    // MARK: Color
+
+    /// The sliders can change until the video starts — after that it would be two colors in one movie.
+    func canAdjust(_ item: QueueItem) -> Bool {
+        (item.status == .waiting || item.status == .stopped) && (item.pieces ?? []).isEmpty
+    }
+
+    func setColors(_ colors: ColorAdjustments, for id: UUID) {
+        guard let i = index(id), canAdjust(items[i]) else { return }
+        items[i].colors = colors.isNormal ? nil : colors
+        save()
+    }
+
+    func item(_ id: UUID) -> QueueItem? { items.first { $0.id == id } }
 
     func clearFinished() {
         items.removeAll { $0.status == .done }
@@ -242,7 +262,7 @@ final class QueueStore {
 
         let item = items[i]
         let job = MovieJob(source: source, workFolder: Self.workFolder, reframe: item.reframe ?? reframeOn,
-                           pieces: item.pieces ?? [], cropTop: item.cropTop)
+                           adjustments: item.colors ?? .normal, pieces: item.pieces ?? [], cropTop: item.cropTop)
         // Read on the job's thread, so through the lock — not the main-actor store (that crashed, 2026-10-28).
         let flag = previewFlag
         job.wantsPreview = { flag.value }

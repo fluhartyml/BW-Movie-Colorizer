@@ -64,6 +64,8 @@ final class MovieJob {
     let source: URL
     let workFolder: URL
     let reframe: Bool
+    /// The user's sliders for this movie — fixed for the whole movie, like Reframe.
+    let adjustments: ColorAdjustments
     /// Pieces already made by an earlier run — the job carries on after the last one.
     private(set) var pieces: [Piece]
     /// Where the reframe crop was at the end of the last piece, so a new piece doesn't jump.
@@ -77,10 +79,12 @@ final class MovieJob {
     private var cancelled = false
     private let lock = NSLock()
 
-    init(source: URL, workFolder: URL, reframe: Bool, pieces: [Piece] = [], cropTop: Int? = nil) {
+    init(source: URL, workFolder: URL, reframe: Bool, adjustments: ColorAdjustments = .normal, pieces: [Piece] = [],
+         cropTop: Int? = nil) {
         self.source = source
         self.workFolder = workFolder
         self.reframe = reframe
+        self.adjustments = adjustments
         self.pieces = pieces
         self.cropTop = cropTop
     }
@@ -235,7 +239,7 @@ final class MovieJob {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
                 guard let out else { throw JobError.writeFailed("no picture buffer") }
                 let top = reframer?.cropTop(for: item.frame) ?? 0
-                Colorizer.paint(item.frame, with: map, cropTop: top, into: out)
+                Colorizer.paint(item.frame, with: map, cropTop: top, into: out, adjust: adjustments)
                 while !videoIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
                 let base = firstWritten ?? item.time
                 guard adaptor.append(out, withPresentationTime: item.time - base) else {

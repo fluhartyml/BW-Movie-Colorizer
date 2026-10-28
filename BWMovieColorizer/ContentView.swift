@@ -26,6 +26,8 @@ struct ContentView: View {
     @State private var picking = false
     @State private var folderFor: QueueItem?
     @State private var showAbout = false
+    /// The movie whose color sliders are open.
+    @State private var adjusting: UUID?
 
     var body: some View {
         NavigationStack {
@@ -36,7 +38,7 @@ struct ContentView: View {
                         toggles
                         if queue.isRunning || queue.current != nil { WorkingStatus() }
                         controls
-                        QueueList(folderFor: $folderFor)
+                        QueueList(folderFor: $folderFor, adjusting: $adjusting)
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity)
@@ -54,12 +56,21 @@ struct ContentView: View {
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.movie, .folder], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { queue.add(urls) }
+            if case .success(let urls) = result {
+                // One movie added → its color sliders open; a folder of many doesn't open one sheet after another.
+                let added = queue.add(urls)
+                if added.count == 1 { adjusting = added[0] }
+            }
         }
         .fileImporter(isPresented: Binding(get: { folderFor != nil }, set: { if !$0 { folderFor = nil } }),
                       allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result, let item = folderFor { queue.grantFolder(url, for: item) }
             folderFor = nil
+        }
+        .sheet(isPresented: Binding(get: { adjusting != nil }, set: { if !$0 { adjusting = nil } })) {
+            if let adjusting {
+                NavigationStack { ColorAdjustView(itemID: adjusting) }
+            }
         }
         .sheet(isPresented: $showAbout) {
             NavigationStack {
@@ -196,6 +207,7 @@ private struct WorkingDots: View {
 private struct QueueList: View {
     @Environment(QueueStore.self) private var queue
     @Binding var folderFor: QueueItem?
+    @Binding var adjusting: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -226,6 +238,12 @@ private struct QueueList: View {
                 Text(describe(item)).font(.appDetail).foregroundStyle(.secondary)
                 if item.status == .needsFolder {
                     Button("Choose Folder…") { folderFor = item }.font(.appDetail)
+                }
+                if queue.canAdjust(item) {
+                    HStack(spacing: 12) {
+                        Button("Adjust Color…") { adjusting = item.id }.font(.appDetail)
+                        if item.colors != nil { Text("Color adjusted").font(.appDetail).foregroundStyle(.secondary) }
+                    }
                 }
             }
             Spacer()

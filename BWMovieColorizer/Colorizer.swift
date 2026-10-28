@@ -35,6 +35,35 @@ struct ColorMap {
     }
 }
 
+/// The user's three sliders for one movie. Each runs −1…1 and rests at 0, which is the picture exactly as the model and
+/// the original give it.
+// REM  HIS ASK, 2026-10-28: "sliders maybe and a sample clip of the movie they chose to use sliders against? maybe across
+// REM  two to five frames" — after "the sapia is being traded for dull and dingy colors". All three act AFTER the model,
+// REM  so moving a slider never runs the model again: the sample frames repaint at once.
+// REM  · Color strength scales the model's a/b — −1 is gray, +1 is twice the color.
+// REM  · Contrast and Brightness act on the lightness, in sRGB's even-looking steps (not linear light), around middle gray.
+struct ColorAdjustments: Codable, Equatable {
+    var strength = 0.0
+    var contrast = 0.0
+    var brightness = 0.0
+
+    static let normal = ColorAdjustments()
+    var isNormal: Bool { self == .normal }
+
+    /// What the model's a and b are multiplied by.
+    var colorScale: Float { Float(1 + strength) }
+
+    /// Linear lightness in 4096 steps → the adjusted linear lightness; nil when Contrast and Brightness are both at rest.
+    var lightnessCurve: [Float]? {
+        guard contrast != 0 || brightness != 0 else { return nil }
+        let k = Float(1 + 0.5 * contrast), offset = Float(0.2 * brightness)
+        return (0...4095).map { i in
+            let e = Lab.encode(Float(i) / 4095)
+            return Lab.decode(max(0, min(1, (e - 0.5) * k + 0.5 + offset)))
+        }
+    }
+}
+
 enum ColorizerError: LocalizedError {
     case modelMissing, badFrame, badOutput
 
@@ -123,8 +152,9 @@ final class Colorizer {
     // MARK: The finished frame — original lightness, the model's color
 
     /// Writes the colorized picture of `frame` into `output`, both BGRA. `cropTop` and the output's height choose the rows
-    /// used when the picture is reframed; otherwise the two are the same size.
-    static func paint(_ frame: CVPixelBuffer, with map: ColorMap, cropTop: Int, into output: CVPixelBuffer) {
+    /// used when the picture is reframed; otherwise the two are the same size. `adjust` is the user's sliders.
+    static func paint(_ frame: CVPixelBuffer, with map: ColorMap, cropTop: Int, into output: CVPixelBuffer,
+                      adjust: ColorAdjustments = .normal) {
         CVPixelBufferLockBaseAddress(frame, .readOnly)
         CVPixelBufferLockBaseAddress(output, [])
         defer {
@@ -139,6 +169,9 @@ final class Colorizer {
         let n = side
         // Which column of the 512-wide color map each picture column takes (nearest neighbour).
         let mapX = (0..<w).map { min(n - 1, $0 * n / w) }
+        let scale = adjust.colorScale
+        let curve = adjust.lightnessCurve ?? []
+        let curved = !curve.isEmpty
 
         map.a.withUnsafeBufferPointer { a in
             map.b.withUnsafeBufferPointer { b in
@@ -149,9 +182,10 @@ final class Colorizer {
                     let s = src + y * srcRow, d = dst + row * dstRow
                     for x in 0..<outW {
                         let p = x * 4
-                        let lum = Lab.luminance(b: s[p], g: s[p + 1], r: s[p + 2])
+                        var lum = Lab.luminance(b: s[p], g: s[p + 1], r: s[p + 2])
+                        if curved { lum = curve[min(4095, Int(lum * 4095 + 0.5))] }
                         let m = my + mapX[x]
-                        let (r, g, bl) = Lab.rgb(luminance: lum, a: a[m], b: b[m])
+                        let (r, g, bl) = Lab.rgb(luminance: lum, a: a[m] * scale, b: b[m] * scale)
                         d[p] = bl; d[p + 1] = g; d[p + 2] = r; d[p + 3] = 255
                     }
                 }
@@ -183,6 +217,12 @@ enum Lab {
     static func encode(_ linear: Float) -> Float {
         let c = max(0, min(1, linear))
         return c <= 0.0031308 ? c * 12.92 : 1.055 * powf(c, 1 / 2.4) - 0.055
+    }
+
+    /// sRGB encoding (0…1) → linear.
+    static func decode(_ encoded: Float) -> Float {
+        let c = max(0, min(1, encoded))
+        return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
     }
 
     @inline(__always)

@@ -36,6 +36,8 @@
 //  Reframer.swift           4:3 → 16:9 crop that slides up/down to follow faces / saliency (Vision)
 //  QueueStore.swift         queue on disk, bookmarks, work-locally-then-move, retry each minute, keep awake
 //  NotificationRelay.swift  "Your queue is done"; Mac tap reveals the file in Finder
+//  ColorSamples.swift       3 sample frames (title cards skipped by Vision text recognition), colored once, repainted
+//  ColorAdjustView.swift    the sample frames + Color strength / Contrast / Brightness sliders, saved per movie
 //  ContentView.swift        preview (side by side when ≥ 700 pt wide), Preview / Reframe toggles, ring, queue
 //  AboutView.swift          build stamp, links, DDColor credit + full Apache-2.0 text, disclaimer
 //  CLIRunner.swift          Mac: --colorize IN OUT [--reframe] — end-to-end test without a window

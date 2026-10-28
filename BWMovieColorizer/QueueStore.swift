@@ -53,6 +53,10 @@ struct QueueItem: Codable, Identifiable, Equatable {
 final class QueueStore {
     private(set) var items: [QueueItem] = []
     private(set) var progress: Double = 0
+    private(set) var framesDone = 0
+    private(set) var totalFrames = 0
+    /// When the current video started, for the time-left estimate.
+    private(set) var jobStarted = Date()
     private(set) var previewColor: CGImage?
     private(set) var previewOriginal: CGImage?
     private(set) var isRunning = false
@@ -71,6 +75,13 @@ final class QueueStore {
     #endif
 
     var current: QueueItem? { items.first { $0.status == .working || $0.status == .saving } }
+    /// Seconds left on the current video, from the pace so far — nil until there is a pace to go by.
+    var secondsLeft: Double? {
+        let elapsed = Date().timeIntervalSince(jobStarted)
+        guard framesDone >= 10, elapsed > 5, totalFrames > framesDone else { return nil }
+        return elapsed / Double(framesDone) * Double(totalFrames - framesDone)
+    }
+
     var hasWaiting: Bool { items.contains { $0.status == .waiting } }
 
     init() {
@@ -185,6 +196,9 @@ final class QueueStore {
         items[i].status = .working
         items[i].message = nil
         progress = 0
+        framesDone = 0
+        totalFrames = 0
+        jobStarted = Date()
         save()
 
         guard let source = Bookmarks.resolve(items[i].fileBookmark) else {
@@ -218,6 +232,8 @@ final class QueueStore {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.progress = update.fraction
+                    self.framesDone = update.framesDone
+                    self.totalFrames = update.totalFrames
                     if let color = update.colorized {
                         self.previewColor = color
                         self.previewOriginal = update.original

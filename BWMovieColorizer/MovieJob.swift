@@ -24,6 +24,8 @@ import CoreVideo
 /// What a job reports while it runs.
 struct JobProgress {
     var fraction: Double
+    var framesDone = 0
+    var totalFrames = 0
     /// The newest finished frame and the same frame as it came in, for Preview — only made while Preview is on.
     var colorized: CGImage?
     var original: CGImage?
@@ -237,7 +239,7 @@ final class MovieJob {
                 throw JobError.writeFailed("the video encoder refused a frame")
             }
             written = index + 1
-            var progress = JobProgress(fraction: min(1, Double(written) / Double(totalFrames)))
+            var progress = JobProgress(fraction: min(1, Double(written) / Double(totalFrames)), framesDone: written, totalFrames: totalFrames)
             if wantsPreview() {
                 progress.colorized = context.createCGImage(CIImage(cvPixelBuffer: out), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(out), height: CVPixelBufferGetHeight(out)))
                 let source = CIImage(cvPixelBuffer: item.frame)

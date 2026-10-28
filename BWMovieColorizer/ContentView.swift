@@ -145,7 +145,7 @@ private struct WorkingStatus: View {
                     .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 14, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.3), value: queue.progress)
-                Text("\(Int((queue.progress * 100).rounded(.down)))%").font(.appPercent)
+                Text(String(format: "%.1f%%", (queue.progress * 1000).rounded(.down) / 10)).font(.appPercent)
             }
             .frame(width: 140, height: 140)
 
@@ -156,8 +156,27 @@ private struct WorkingStatus: View {
                 }
                 .font(.appHeadline)
                 if let current = queue.current { Text(current.name).font(.appDetail).foregroundStyle(.secondary).lineLimit(2) }
+                if queue.totalFrames > 0 {
+                    // REM  HIS CATCH, 2026-10-28: a 68-minute film sat at "0%" for minutes and looked frozen. The frame count
+                    // REM  moves with every frame, and the time left comes from the pace so far (progress_must_prove_it_is_alive).
+                    Text(frameLine).font(.appDetail).monospacedDigit()
+                }
             }
         }
+    }
+}
+
+private extension WorkingStatus {
+    var frameLine: String {
+        var line = "Frame \(queue.framesDone.formatted()) of \(queue.totalFrames.formatted())"
+        if let left = queue.secondsLeft {
+            let formatter = DateComponentsFormatter()
+            formatter.allowedUnits = left >= 3600 ? [.hour, .minute] : [.minute]
+            formatter.unitsStyle = .full
+            formatter.maximumUnitCount = 2
+            line += " · about \(formatter.string(from: max(60, left)) ?? "") left"
+        }
+        return line
     }
 }
 

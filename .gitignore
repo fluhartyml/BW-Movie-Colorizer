@@ -1,0 +1,6 @@
+# The Core ML model is ~450 MB — over GitHub's file limit. Make it with video-colorizer's coreml/convert.py
+# and put it at BWMovieColorizer/DDColor.mlpackage (see BWMovieColorizer_DeveloperNotes.swift).
+BWMovieColorizer/DDColor.mlpackage/
+xcuserdata/
+.DS_Store
+build/

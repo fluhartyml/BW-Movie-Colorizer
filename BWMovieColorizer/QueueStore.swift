@@ -1,0 +1,395 @@
+//
+//  QueueStore.swift
+//  BWMovieColorizer
+//
+//  The queue: the videos waiting, the one working, and where each finished copy went. Kept on disk, so it survives a
+//  relaunch.
+//
+// REM  HIS DESIGN, 2026-10-28:
+// REM  · "i would queue up black and white videos and let it run over night." One at a time, in order.
+// REM  · "the video file would have to be accessable by the files app so it can either be on a network drive or a usb c
+// REM    external thumbdrive." Files come from the system file picker; bookmarks keep access across the night.
+// REM  · "same folder as the original with (Colorized) appended" — Movie.mp4 → Movie (Colorized).mp4.
+// REM  · "process it on device and then move it to the original folder" — written to the app's own storage, copied next
+// REM    to the original only when finished. If the folder can't be reached then, the file waits and is tried again
+// REM    every minute. An existing file of that name is never overwritten.
+// REM  · "a notification when the queue is done maybe opens the finder to the new file" (NotificationRelay).
+// REM  Choosing a FOLDER gives the app permission to save into it; choosing single files from a drive may not, and then
+// REM  the app asks for the folder once, when the copy is ready.
+//
+
+import CoreGraphics
+import Foundation
+import Observation
+import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+#endif
+
+struct QueueItem: Codable, Identifiable, Equatable {
+    enum Status: String, Codable { case waiting, working, saving, needsFolder, waitingForFolder, done, failed, stopped }
+
+    let id: UUID
+    var name: String
+    var fileBookmark: Data
+    var folderBookmark: Data?
+    var status: Status = .waiting
+    var message: String?
+    /// The finished file in the app's own storage while it waits to be moved.
+    var localFile: String?
+    /// Where the color copy was saved, for the list and the notification.
+    var savedName: String?
+    var savedBookmark: Data?
+
+    var colorizedName: String {
+        let url = URL(fileURLWithPath: name)
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+        return url.deletingPathExtension().lastPathComponent + " (Colorized)." + ext
+    }
+}
+
+@MainActor
+@Observable
+final class QueueStore {
+    private(set) var items: [QueueItem] = []
+    private(set) var progress: Double = 0
+    private(set) var previewColor: CGImage?
+    private(set) var previewOriginal: CGImage?
+    private(set) var isRunning = false
+    /// Read by the running job once per frame.
+    var previewOn = true
+    var reframeOn = false
+
+    @ObservationIgnored private var job: MovieJob?
+    @ObservationIgnored private var colorizer: Colorizer?
+    @ObservationIgnored private var retryTimer: Timer?
+    @ObservationIgnored private var lastPreview = Date.distantPast
+    #if os(macOS)
+    @ObservationIgnored private var activity: NSObjectProtocol?
+    #endif
+
+    var current: QueueItem? { items.first { $0.status == .working || $0.status == .saving } }
+    var hasWaiting: Bool { items.contains { $0.status == .waiting } }
+
+    init() {
+        load()
+        // A job that was running when the app last quit starts again from the beginning.
+        for i in items.indices where items[i].status == .working || items[i].status == .saving {
+            items[i].status = .waiting
+            items[i].message = nil
+        }
+        save()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.retrySaving() }
+        }
+        retrySaving()
+    }
+
+    // MARK: Adding
+
+    /// Adds the picked videos, or every video in a picked folder.
+    func add(_ urls: [URL]) {
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                guard let folderMark = Bookmarks.make(url) else { continue }
+                let contents = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.contentTypeKey],
+                                                                             options: [.skipsHiddenFiles])) ?? []
+                let names = Set(contents.map(\.lastPathComponent))
+                for file in contents.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
+                where Self.isVideo(file) && !file.lastPathComponent.contains("(Colorized)") {
+                    var item = QueueItem(id: UUID(), name: file.lastPathComponent, fileBookmark: Bookmarks.make(file) ?? Data(), folderBookmark: folderMark)
+                    if names.contains(item.colorizedName) { continue }   // already colorized
+                    if item.fileBookmark.isEmpty { item.status = .failed; item.message = "This file couldn't be opened." }
+                    append(item)
+                }
+            } else if let mark = Bookmarks.make(url) {
+                append(QueueItem(id: UUID(), name: url.lastPathComponent, fileBookmark: mark))
+            }
+        }
+        save()
+    }
+
+    private func append(_ item: QueueItem) {
+        // The same file twice is one entry.
+        if items.contains(where: { $0.name == item.name && $0.status != .done && $0.status != .failed }) { return }
+        items.append(item)
+    }
+
+    private static func isVideo(_ url: URL) -> Bool {
+        let type = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType) ?? UTType(filenameExtension: url.pathExtension)
+        return type?.conforms(to: .movie) == true
+    }
+
+    func remove(_ item: QueueItem) {
+        guard item.status != .working, item.status != .saving else { return }
+        if let local = item.localFile { try? FileManager.default.removeItem(at: Self.workFolder.appendingPathComponent(local)) }
+        items.removeAll { $0.id == item.id }
+        save()
+    }
+
+    func clearFinished() {
+        items.removeAll { $0.status == .done }
+        save()
+    }
+
+    /// Gives a waiting copy the folder it should be saved into.
+    func grantFolder(_ folder: URL, for item: QueueItem) {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let mark = Bookmarks.make(folder), let i = index(of: item) else { return }
+        items[i].folderBookmark = mark
+        items[i].status = .saving
+        save()
+        Task { await moveIntoPlace(items[i].id) }
+    }
+
+    // MARK: Running
+
+    func start() {
+        guard !isRunning else { return }
+        for i in items.indices where items[i].status == .stopped { items[i].status = .waiting; items[i].message = nil }
+        isRunning = true
+        keepAwake(true)
+        NotificationRelay.askPermission()
+        Task { await runQueue() }
+    }
+
+    func stop() {
+        job?.cancel()
+        isRunning = false
+    }
+
+    private func runQueue() async {
+        var finished = 0
+        while isRunning, let next = items.first(where: { $0.status == .waiting }) {
+            if await colorize(next.id) { finished += 1 }
+        }
+        let wasRunning = isRunning
+        isRunning = false
+        keepAwake(false)
+        previewColor = nil
+        previewOriginal = nil
+        if wasRunning, finished > 0 {
+            let last = items.last { $0.status == .done }
+            NotificationRelay.queueDone(count: finished, lastSaved: last?.savedBookmark)
+        }
+    }
+
+    /// Colorizes one item; true when its copy was made.
+    private func colorize(_ id: UUID) async -> Bool {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
+        items[i].status = .working
+        items[i].message = nil
+        progress = 0
+        save()
+
+        guard let source = Bookmarks.resolve(items[i].fileBookmark) else {
+            return fail(id, "This video can't be reached. Is its drive connected?")
+        }
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+
+        // Room on the device for the new file?
+        let needed = await MovieJob.estimatedBytes(for: source)
+        if let free = try? Self.workFolder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           needed > 0, free < needed + 500_000_000 {
+            return fail(id, "There isn't enough free space on this device to make the color copy (about \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) needed).")
+        }
+
+        do {
+            if colorizer == nil { colorizer = try Colorizer() }
+        } catch {
+            return fail(id, error.localizedDescription)
+        }
+        guard let colorizer else { return false }
+
+        let localName = id.uuidString + "." + (URL(fileURLWithPath: items[i].colorizedName).pathExtension)
+        let local = Self.workFolder.appendingPathComponent(localName)
+        let job = MovieJob(source: source, destination: local, reframe: reframeOn)
+        job.wantsPreview = { [weak self] in
+            // Read off the main thread: a stale answer for one frame is harmless.
+            MainActor.assumeIsolated { self?.previewOn ?? false }
+        }
+        job.onProgress = { [weak self] update in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.progress = update.fraction
+                    if let color = update.colorized {
+                        self.previewColor = color
+                        self.previewOriginal = update.original
+                    }
+                }
+            }
+        }
+        self.job = job
+
+        do {
+            try await Task.detached(priority: .userInitiated) { try await job.run(colorizer: colorizer) }.value
+        } catch JobError.stopped {
+            self.job = nil
+            try? FileManager.default.removeItem(at: local)
+            if let i = index(id) { items[i].status = .stopped; items[i].message = "Stopped — it will start from the beginning next time." }
+            save()
+            return false
+        } catch {
+            self.job = nil
+            return fail(id, error.localizedDescription)
+        }
+        self.job = nil
+
+        guard let i = index(id) else { return false }
+        items[i].localFile = localName
+        items[i].status = .saving
+        items[i].message = job.notes.isEmpty ? nil : job.notes.joined(separator: " ")
+        save()
+        await moveIntoPlace(id)
+        return true
+    }
+
+    private func fail(_ id: UUID, _ why: String) -> Bool {
+        if let i = index(id) { items[i].status = .failed; items[i].message = why }
+        save()
+        return false
+    }
+
+    // MARK: Moving the finished file next to the original
+
+    private func moveIntoPlace(_ id: UUID) async {
+        guard let i = index(id), let localName = items[i].localFile else { return }
+        let local = Self.workFolder.appendingPathComponent(localName)
+        let item = items[i]
+
+        // The folder: the one he picked, or else the original's own folder.
+        var folder: URL?
+        var folderScoped = false
+        if let mark = item.folderBookmark, let url = Bookmarks.resolve(mark) {
+            folder = url
+            folderScoped = url.startAccessingSecurityScopedResource()
+        }
+        var fileScoped = false
+        var source: URL?
+        if folder == nil, let url = Bookmarks.resolve(item.fileBookmark) {
+            source = url
+            fileScoped = url.startAccessingSecurityScopedResource()
+            folder = url.deletingLastPathComponent()
+        }
+        defer {
+            if folderScoped { folder?.stopAccessingSecurityScopedResource() }
+            if fileScoped { source?.stopAccessingSecurityScopedResource() }
+        }
+        guard let folder else {
+            items[i].status = .waitingForFolder
+            items[i].message = "Its folder can't be reached right now. Trying again every minute."
+            save()
+            return
+        }
+
+        let destination = folder.appendingPathComponent(item.colorizedName)
+        let result: Result<Void, Error> = await Task.detached {
+            Result { try Self.copy(local, to: destination) }
+        }.value
+
+        guard let j = index(id) else { return }
+        switch result {
+        case .success:
+            try? FileManager.default.removeItem(at: local)
+            items[j].status = .done
+            items[j].localFile = nil
+            items[j].savedName = item.colorizedName
+            items[j].savedBookmark = Bookmarks.make(destination)
+        case .failure(let error as CopyError) where error == .exists:
+            items[j].status = .failed
+            items[j].message = "A file named \(item.colorizedName) is already in that folder, so the new copy was kept in the app instead of replacing it."
+        case .failure(let error as NSError) where error.domain == NSCocoaErrorDomain
+                && [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(error.code):
+            items[j].status = .needsFolder
+            items[j].message = "Choose this video's folder so the color copy can be saved next to it."
+        case .failure:
+            items[j].status = .waitingForFolder
+            items[j].message = "Its folder can't be reached right now. Trying again every minute."
+        }
+        save()
+    }
+
+    private enum CopyError: Error { case exists }
+
+    nonisolated private static func copy(_ local: URL, to destination: URL) throws {
+        var coordinationError: NSError?
+        var thrown: Error?
+        NSFileCoordinator().coordinate(writingItemAt: destination, options: [], error: &coordinationError) { url in
+            do {
+                if FileManager.default.fileExists(atPath: url.path) { throw CopyError.exists }
+                try FileManager.default.copyItem(at: local, to: url)
+            } catch { thrown = error }
+        }
+        if let error = coordinationError ?? thrown { throw error }
+    }
+
+    private func retrySaving() {
+        for item in items where item.status == .waitingForFolder {
+            if let i = index(item.id) { items[i].status = .saving }
+            Task { await moveIntoPlace(item.id) }
+        }
+    }
+
+    // MARK: Staying awake through the night
+
+    private func keepAwake(_ on: Bool) {
+        #if os(iOS)
+        UIApplication.shared.isIdleTimerDisabled = on
+        #else
+        if on, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Colorizing your queue")
+        } else if !on, let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+        #endif
+    }
+
+    // MARK: Storage
+
+    private func index(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
+    private func index(of item: QueueItem) -> Int? { index(item.id) }
+
+    nonisolated static var workFolder: URL {
+        let url = URL.applicationSupportDirectory.appendingPathComponent("Working", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private static var queueFile: URL { URL.applicationSupportDirectory.appendingPathComponent("queue.json") }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: Self.queueFile) else { return }
+        items = (try? JSONDecoder().decode([QueueItem].self, from: data)) ?? []
+    }
+
+    private func save() {
+        try? FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(items).write(to: Self.queueFile, options: .atomic)
+    }
+}
+
+/// Security-scoped bookmarks — how the app keeps its permission to a file or folder overnight and across launches.
+enum Bookmarks {
+    static func make(_ url: URL) -> Data? {
+        #if os(macOS)
+        try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        #else
+        try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #endif
+    }
+
+    static func resolve(_ data: Data) -> URL? {
+        var stale = false
+        #if os(macOS)
+        return try? URL(resolvingBookmarkData: data, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
+        #else
+        return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        #endif
+    }
+}

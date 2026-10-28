@@ -10,7 +10,10 @@
 // REM  (~/Library/Containers/com.nightgard.BWMovieColorizer/Data/tmp/).
 // REM
 // REM    "B&W Movie Colorizer.app/Contents/MacOS/B&W Movie Colorizer" --colorize IN OUT [--reframe] [--preview]
-// REM  --preview makes the Preview pictures too, as the app does with Preview on (that path crashed once, 2026-10-28).
+// REM        [--piece SECONDS] [--stop-at FRACTION]
+// REM  --preview      makes the Preview pictures too, as the app does with Preview on (that path crashed once, 2026-10-28).
+// REM  --piece        piece length in seconds of film (default 60), to test joins on a short clip.
+// REM  --stop-at 0.5  stops half way, then starts a NEW job from the pieces kept — the resume path, end to end.
 //
 
 #if os(macOS)
@@ -20,22 +23,45 @@ enum CLIRunner {
     static func runIfRequested() {
         let args = CommandLine.arguments
         guard let flag = args.firstIndex(of: "--colorize"), args.count > flag + 2 else { return }
+        func value(_ name: String) -> Double? { args.firstIndex(of: name).flatMap { args.count > $0 + 1 ? Double(args[$0 + 1]) : nil } }
         let source = URL(fileURLWithPath: args[flag + 1]), destination = URL(fileURLWithPath: args[flag + 2])
-        let job = MovieJob(source: source, destination: destination, reframe: args.contains("--reframe"))
-        let preview = args.contains("--preview")
-        job.wantsPreview = { preview }
-        var previews = 0
+        let work = destination.deletingLastPathComponent()
+        let reframe = args.contains("--reframe"), preview = args.contains("--preview")
+        let stopAt = value("--stop-at")
         let started = Date()
-        var lastShown = -1
-        job.onProgress = { progress in
-            if progress.colorized != nil, progress.original != nil { previews += 1 }
-            let percent = Int(progress.fraction * 100)
-            if percent != lastShown, percent % 10 == 0 { lastShown = percent; print("\(percent)%"); fflush(stdout) }
+
+        func makeJob(_ pieces: [Piece], _ top: Int?) -> MovieJob {
+            let job = MovieJob(source: source, workFolder: work, reframe: reframe, pieces: pieces, cropTop: top)
+            if let piece = value("--piece") { job.pieceLength = piece }
+            job.wantsPreview = { preview }
+            return job
         }
+
         let done = DispatchSemaphore(value: 0)
         var failure: Error?
         Task.detached {
-            do { try await job.run(colorizer: try Colorizer()) } catch { failure = error }
+            do {
+                let colorizer = try Colorizer()
+                var job = makeJob([], nil)
+                var previews = 0
+                job.onProgress = { p in
+                    if p.colorized != nil { previews += 1 }
+                    if let stopAt, p.fraction >= stopAt { job.cancel() }
+                }
+                do {
+                    try await job.makePieces(colorizer: colorizer)
+                } catch JobError.stopped {
+                    print("STOPPED with \(job.pieces.count) pieces, ending at \(String(format: "%.2f", job.pieces.last.map { $0.start + $0.length } ?? 0)) s")
+                    job = makeJob(job.pieces, job.cropTop)
+                    job.onProgress = { p in if p.colorized != nil { previews += 1 } }
+                    try await job.makePieces(colorizer: colorizer)
+                    print("RESUMED to \(job.pieces.count) pieces")
+                }
+                let notes = try await MovieJob.assemble(source: source, pieces: job.pieces, workFolder: work, into: destination)
+                for piece in job.pieces { try? FileManager.default.removeItem(at: work.appendingPathComponent(piece.file)) }
+                for note in notes { print("NOTE: \(note)") }
+                if preview { print("PREVIEW pictures made: \(previews)") }
+            } catch { failure = error }
             done.signal()
         }
         done.wait()
@@ -43,8 +69,6 @@ enum CLIRunner {
             print("FAILED: \(failure.localizedDescription)")
             exit(1)
         }
-        for note in job.notes { print("NOTE: \(note)") }
-        if preview { print("PREVIEW pictures made: \(previews)") }
         print(String(format: "DONE in %.1f s → %@", Date().timeIntervalSince(started), destination.path))
         exit(0)
     }

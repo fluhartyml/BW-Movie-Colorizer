@@ -3,18 +3,20 @@
 //  BWMovieColorizer
 //
 //  Colorizes one movie into a new file: every frame through the model, the color steadied across frames, the
-//  original's sound and subtitles carried over untouched.
+//  original's sound and subtitles carried over untouched. Works in pieces so it can stop and pick up again.
 //
 // REM  HIS RULES FOR THE OUTPUT, 2026-10-28:
-// REM  · "yes keep the audio and subtitles" · "if it colorized with no sound that would be a broken app." Every other
-// REM    track is copied as is (passthrough). If the container won't take a sound track as it is, the sound is
-// REM    re-encoded to AAC rather than dropped. Only a subtitle track the container can't hold is left out, and the job
-// REM    says so — never silently.
-// REM  · The new file is written on the device first and moved next to the original only when finished
-// REM    (QueueStore) — "im wondering if it should process it on device and then move it to the original folder".
+// REM  · "yes keep the audio and subtitles" · "if it colorized with no sound that would be a broken app." The sound
+// REM    and subtitle tracks are taken from the ORIGINAL, whole and untouched, and joined to the new picture at the end.
+// REM  · The new file is made on the device first and moved next to the original only when finished (QueueStore).
+// REM  RESUME — his "yes build resume", 2026-10-28, after "if i press stop does it save what has been done?" (it didn't,
+// REM  and his 68-minute film was a 6½-hour job). The picture is made in 1-minute PIECES, each a finished file in the
+// REM  work folder. Stop closes the piece it is in at the frame it reached; a crash loses at most the piece in
+// REM  progress. Start carries on from the end of the last piece. When the last piece is done, the pieces and the
+// REM  original's other tracks are joined into the one finished file, copied as they are (no re-encoding).
 // REM  STEADY COLOR: DDColor colors each frame on its own, so the color flickers. As in video-colorizer's smooth.sh,
-// REM  only the COLOR is averaged over 7 frames — here centred (3 before, 3 after) so it doesn't lag a cut.
-// REM  Brightness is never averaged, so nothing blurs.
+// REM  only the COLOR is averaged over 7 frames — centred (3 before, 3 after). Each piece also reads a few frames past
+// REM  its own edges so the steadying is the same across a join.
 //
 
 import AVFoundation
@@ -31,6 +33,15 @@ struct JobProgress {
     var original: CGImage?
 }
 
+/// One finished piece of the new picture, in the work folder.
+struct Piece: Codable, Equatable {
+    /// File name in the work folder.
+    var file: String
+    /// Where in the original this piece starts, and how long it runs, in seconds.
+    var start: Double
+    var length: Double
+}
+
 enum JobError: LocalizedError {
     case noVideo, unreadable(String), writeFailed(String), stopped
 
@@ -45,21 +56,33 @@ enum JobError: LocalizedError {
 }
 
 final class MovieJob {
+    /// A minute of film per piece — at about 5 frames a second, an accidental close loses at most ~6 minutes of work.
+    /// His words, 2026-10-28: "the user may get tired and close the app on accident we dont want his first 6 of 12
+    /// hours to be lost."
+    static let pieceSeconds = 60.0
+
     let source: URL
-    let destination: URL
+    let workFolder: URL
     let reframe: Bool
+    /// Pieces already made by an earlier run — the job carries on after the last one.
+    private(set) var pieces: [Piece]
+    /// Where the reframe crop was at the end of the last piece, so a new piece doesn't jump.
+    private(set) var cropTop: Int?
+    var pieceLength = MovieJob.pieceSeconds
     /// Asked once per frame — Preview pictures are only made while it answers yes.
     var wantsPreview: () -> Bool = { false }
     var onProgress: (JobProgress) -> Void = { _ in }
-    /// Notes for the person, e.g. a subtitle track that couldn't come along.
-    private(set) var notes: [String] = []
+    /// Called after each piece is finished, so it can be saved for a resume.
+    var onPiece: (Piece, Int?) -> Void = { _, _ in }
     private var cancelled = false
     private let lock = NSLock()
 
-    init(source: URL, destination: URL, reframe: Bool) {
+    init(source: URL, workFolder: URL, reframe: Bool, pieces: [Piece] = [], cropTop: Int? = nil) {
         self.source = source
-        self.destination = destination
+        self.workFolder = workFolder
         self.reframe = reframe
+        self.pieces = pieces
+        self.cropTop = cropTop
     }
 
     func cancel() { lock.withLock { cancelled = true } }
@@ -73,7 +96,8 @@ final class MovieJob {
         }
     }
 
-    /// Rough size of the finished file, to check there is room on the device before starting.
+    /// Rough size of the finished file, to check there is room on the device before starting. Counted twice: the pieces
+    /// and the joined file are both on the device for a moment at the end.
     static func estimatedBytes(for url: URL) async -> Int64 {
         let asset = AVURLAsset(url: url)
         guard let seconds = try? await asset.load(.duration).seconds, seconds.isFinite,
@@ -81,127 +105,63 @@ final class MovieJob {
               let size = try? await track.load(.naturalSize) else { return 0 }
         let fps = Double((try? await track.load(.nominalFrameRate)) ?? 25)
         let video = videoBitRate(width: Int(size.width), height: Int(size.height), fps: fps)
-        return Int64((video + 400_000) * seconds / 8)
+        return Int64((video + 400_000) * seconds / 8) * 2
     }
 
     private static func videoBitRate(width: Int, height: Int, fps: Double) -> Double {
         max(1_000_000, Double(width * height) * max(fps, 1) * 0.2)
     }
 
-    // MARK: Run
+    // MARK: The picture, piece by piece
 
-    func run(colorizer: Colorizer) async throws {
+    private struct Source {
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let duration: Double
+        let fps: Double
+        let width: Int, height: Int
+        let transform: CGAffineTransform
+        let pixelAspect: (ratio: Double, h: Int, v: Int)
+    }
+
+    /// Makes every piece not made yet. Throws `JobError.stopped` after closing the piece it was in.
+    func makePieces(colorizer: Colorizer) async throws {
         let asset = AVURLAsset(url: source)
         let tracks: [AVAssetTrack]
-        do { tracks = try await asset.load(.tracks) } catch { throw JobError.unreadable(error.localizedDescription) }
-        guard let videoTrack = tracks.first(where: { $0.mediaType == .video }) else { throw JobError.noVideo }
-
-        let size = try await videoTrack.load(.naturalSize)
-        let transform = try await videoTrack.load(.preferredTransform)
-        let fps = Double(try await videoTrack.load(.nominalFrameRate))
-        let duration = try await asset.load(.duration).seconds
-        let totalFrames = max(1, Int((duration * (fps > 0 ? fps : 25)).rounded()))
-        let format = try await videoTrack.load(.formatDescriptions).first
-        let pixelAspect = Self.pixelAspect(format)
+        do { tracks = try await asset.loadTracks(withMediaType: .video) } catch { throw JobError.unreadable(error.localizedDescription) }
+        guard let track = tracks.first else { throw JobError.noVideo }
+        let size = try await track.load(.naturalSize)
+        let format = try await track.load(.formatDescriptions).first
         // The stored picture's size — naturalSize is already stretched by the pixel aspect (704 × 576 shows as 768 × 576),
         // and the frames the reader hands over are the stored size.
         let stored = format.map { CMVideoFormatDescriptionGetDimensions($0) }
-        let width = stored.map { Int($0.width) } ?? Int(size.width), height = stored.map { Int($0.height) } ?? Int(size.height)
+        let nominal = Double(try await track.load(.nominalFrameRate))
+        let info = Source(asset: asset, track: track,
+                          duration: try await asset.load(.duration).seconds,
+                          fps: nominal > 0 ? nominal : 25,
+                          width: stored.map { Int($0.width) } ?? Int(size.width),
+                          height: stored.map { Int($0.height) } ?? Int(size.height),
+                          transform: try await track.load(.preferredTransform),
+                          pixelAspect: Self.pixelAspect(format))
+        let reframer = reframe ? Reframer(width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio, startTop: cropTop) : nil
 
-        let reframer = reframe ? Reframer(width: width, height: height, pixelAspect: pixelAspect.ratio) : nil
-        let outHeight = reframer?.cropHeight ?? height
-
-        // Reader
-        let reader: AVAssetReader
-        do { reader = try AVAssetReader(asset: asset) } catch { throw JobError.unreadable(error.localizedDescription) }
-        let videoOut = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-        reader.add(videoOut)
-
-        // Writer
-        try? FileManager.default.removeItem(at: destination)
-        let writer: AVAssetWriter
-        do { writer = try AVAssetWriter(outputURL: destination, fileType: Self.fileType(for: destination)) } catch { throw JobError.writeFailed(error.localizedDescription) }
-        var compression: [String: Any] = [AVVideoAverageBitRateKey: Self.videoBitRate(width: width, height: outHeight, fps: fps)]
-        if fps > 0 { compression[AVVideoExpectedSourceFrameRateKey] = fps }
-        var videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: outHeight,
-            AVVideoCompressionPropertiesKey: compression,
-        ]
-        if pixelAspect.ratio != 1 {
-            videoSettings[AVVideoPixelAspectRatioKey] = [AVVideoPixelAspectRatioHorizontalSpacingKey: pixelAspect.h,
-                                                         AVVideoPixelAspectRatioVerticalSpacingKey: pixelAspect.v]
-        }
-        let videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        videoIn.transform = transform
-        videoIn.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: outHeight,
-        ])
-        writer.add(videoIn)
-
-        // Every other track — sound, subtitles, captions — carried over.
-        var copies: [(AVAssetReaderTrackOutput, AVAssetWriterInput)] = []
-        for track in tracks where track.mediaType != .video {
-            let hint = try? await track.load(.formatDescriptions).first
-            let passIn = AVAssetWriterInput(mediaType: track.mediaType, outputSettings: nil, sourceFormatHint: hint)
-            passIn.expectsMediaDataInRealTime = false
-            if writer.canAdd(passIn) {
-                let out = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-                guard reader.canAdd(out) else { continue }
-                reader.add(out); writer.add(passIn)
-                copies.append((out, passIn))
-            } else if track.mediaType == .audio {
-                let out = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
-                let aacIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                    AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2, AVSampleRateKey: 48_000, AVEncoderBitRateKey: 192_000,
-                ])
-                aacIn.expectsMediaDataInRealTime = false
-                guard reader.canAdd(out), writer.canAdd(aacIn) else { notes.append("A sound track couldn't be carried over."); continue }
-                reader.add(out); writer.add(aacIn)
-                copies.append((out, aacIn))
-                notes.append("The sound was re-encoded to AAC so this file type could hold it.")
-            } else {
-                notes.append("A subtitle or caption track couldn't be carried over into this file type.")
+        while true {
+            let start = pieces.last.map { $0.start + $0.length } ?? 0
+            // The last frame starts less than a frame before the end.
+            guard start < info.duration - 0.5 / info.fps else { return }
+            if isCancelled { throw JobError.stopped }
+            let end = min(info.duration, start + pieceLength)
+            let file = "piece-\(UUID().uuidString).mov"
+            let made = try writePiece(info, from: start, to: end, file: file, reframer: reframer, colorizer: colorizer)
+            cropTop = reframer?.currentTop
+            if let made {
+                pieces.append(made)
+                onPiece(made, cropTop)
             }
-        }
-
-        guard reader.startReading() else { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
-        guard writer.startWriting() else { throw JobError.writeFailed(writer.error?.localizedDescription ?? "unknown") }
-        writer.startSession(atSourceTime: .zero)
-
-        // The other tracks feed themselves while the video works.
-        let group = DispatchGroup()
-        for (i, (out, input)) in copies.enumerated() {
-            group.enter()
-            let queue = DispatchQueue(label: "copy.\(i)")
-            input.requestMediaDataWhenReady(on: queue) {
-                while input.isReadyForMoreMediaData {
-                    guard let sample = out.copyNextSampleBuffer() else {
-                        input.markAsFinished(); group.leave(); return
-                    }
-                    if !input.append(sample) { input.markAsFinished(); group.leave(); return }
-                }
+            if made == nil || made!.start + made!.length < end - 0.5 / info.fps {
+                // Closed early — stopped part way through.
+                throw JobError.stopped
             }
-        }
-
-        do {
-            try writeVideo(reader: reader, videoOut: videoOut, videoIn: videoIn, adaptor: adaptor, colorizer: colorizer,
-                           reframer: reframer, totalFrames: totalFrames)
-        } catch {
-            reader.cancelReading(); writer.cancelWriting()
-            try? FileManager.default.removeItem(at: destination)
-            throw error
-        }
-
-        await withCheckedContinuation { done in group.notify(queue: .global()) { done.resume() } }
-        await writer.finishWriting()
-        if writer.status != .completed {
-            try? FileManager.default.removeItem(at: destination)
-            throw JobError.writeFailed(writer.error?.localizedDescription ?? "unknown")
         }
     }
 
@@ -211,67 +171,186 @@ final class MovieJob {
         let map: ColorMap
     }
 
-    private func writeVideo(reader: AVAssetReader, videoOut: AVAssetReaderTrackOutput, videoIn: AVAssetWriterInput,
-                            adaptor: AVAssetWriterInputPixelBufferAdaptor, colorizer: Colorizer, reframer: Reframer?,
-                            totalFrames: Int) throws {
+    /// One piece: frames from `start` up to `end`. Returns nil if stopped before any frame was written.
+    private func writePiece(_ info: Source, from start: Double, to end: Double, file: String, reframer: Reframer?,
+                            colorizer: Colorizer) throws -> Piece? {
+        let url = workFolder.appendingPathComponent(file)
+        let outHeight = reframer?.cropHeight ?? info.height
+        let margin = 4 / info.fps   // a few frames either side, for the color steadying
+
+        let reader: AVAssetReader
+        do { reader = try AVAssetReader(asset: info.asset) } catch { throw JobError.unreadable(error.localizedDescription) }
+        let readFrom = max(0, start - margin)
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: readFrom, preferredTimescale: 600),
+                                       end: CMTime(seconds: min(info.duration, end + margin), preferredTimescale: 600))
+        let videoOut = AVAssetReaderTrackOutput(track: info.track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        reader.add(videoOut)
+
+        let writer: AVAssetWriter
+        do { writer = try AVAssetWriter(outputURL: url, fileType: .mov) } catch { throw JobError.writeFailed(error.localizedDescription) }
+        var settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: info.width,
+            AVVideoHeightKey: outHeight,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.videoBitRate(width: info.width, height: outHeight, fps: info.fps),
+                                              AVVideoExpectedSourceFrameRateKey: info.fps],
+        ]
+        if info.pixelAspect.ratio != 1 {
+            settings[AVVideoPixelAspectRatioKey] = [AVVideoPixelAspectRatioHorizontalSpacingKey: info.pixelAspect.h,
+                                                    AVVideoPixelAspectRatioVerticalSpacingKey: info.pixelAspect.v]
+        }
+        let videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        videoIn.transform = info.transform
+        videoIn.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: info.width,
+            kCVPixelBufferHeightKey as String: outHeight,
+        ])
+        writer.add(videoIn)
+
+        guard reader.startReading() else { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
+        guard writer.startWriting() else { throw JobError.writeFailed(writer.error?.localizedDescription ?? "unknown") }
+        writer.startSession(atSourceTime: .zero)
+
         let context = CIContext()
-        // The frames around the one being written; window[0] is frame number `first`.
+        let totalFrames = max(1, Int((info.duration * info.fps).rounded()))
+        // Every frame read, in order; frames are written once the 3 after them are in.
         var window: [Pending] = []
-        var first = 0
-        var written = 0
-        var finishedReading = false
+        var first = 0          // frame number of window[0]
+        var nextToWrite = 0    // index (in reading order) of the next frame to write or skip
+        var firstWritten: CMTime?
+        var lastWritten: CMTime?
+        var stopped = false
 
-        func write(_ index: Int) throws {
-            let lo = max(first, index - 3), hi = min(first + window.count - 1, index + 3)
+        func inPiece(_ t: CMTime) -> Bool { t.seconds >= start - 0.25 / info.fps && t.seconds < end - 0.25 / info.fps }
+
+        func handle(_ index: Int) throws {
             let item = window[index - first]
-            let map = ColorMap.average(window[(lo - first)...(hi - first)].map(\.map))
-            guard let pool = adaptor.pixelBufferPool else { throw JobError.writeFailed("no picture buffers") }
-            var out: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-            guard let out else { throw JobError.writeFailed("no picture buffer") }
-            let top = reframer?.cropTop(for: item.frame) ?? 0
-            Colorizer.paint(item.frame, with: map, cropTop: top, into: out)
-            while !videoIn.isReadyForMoreMediaData {
-                if isCancelled { throw JobError.stopped }
-                Thread.sleep(forTimeInterval: 0.01)
+            if inPiece(item.time) {
+                let lo = max(first, index - 3), hi = min(first + window.count - 1, index + 3)
+                let map = ColorMap.average(window[(lo - first)...(hi - first)].map(\.map))
+                guard let pool = adaptor.pixelBufferPool else { throw JobError.writeFailed("no picture buffers") }
+                var out: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+                guard let out else { throw JobError.writeFailed("no picture buffer") }
+                let top = reframer?.cropTop(for: item.frame) ?? 0
+                Colorizer.paint(item.frame, with: map, cropTop: top, into: out)
+                while !videoIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
+                let base = firstWritten ?? item.time
+                guard adaptor.append(out, withPresentationTime: item.time - base) else {
+                    throw JobError.writeFailed(writer.error?.localizedDescription ?? "the video encoder refused a frame")
+                }
+                if firstWritten == nil { firstWritten = item.time }
+                lastWritten = item.time
+
+                let done = Int((item.time.seconds * info.fps).rounded()) + 1
+                var progress = JobProgress(fraction: min(1, item.time.seconds / max(info.duration, 0.001)),
+                                           framesDone: min(done, totalFrames), totalFrames: totalFrames)
+                if wantsPreview() {
+                    progress.colorized = context.createCGImage(CIImage(cvPixelBuffer: out), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(out), height: CVPixelBufferGetHeight(out)))
+                    let original = CIImage(cvPixelBuffer: item.frame)
+                    let h = Int(original.extent.height), cropH = CVPixelBufferGetHeight(out)
+                    // Core Image's y runs bottom-up: the same rows the crop kept.
+                    progress.original = context.createCGImage(original, from: CGRect(x: 0, y: h - top - cropH, width: Int(original.extent.width), height: cropH))
+                }
+                onProgress(progress)
             }
-            guard adaptor.append(out, withPresentationTime: item.time) else {
-                throw JobError.writeFailed("the video encoder refused a frame")
-            }
-            written = index + 1
-            var progress = JobProgress(fraction: min(1, Double(written) / Double(totalFrames)), framesDone: written, totalFrames: totalFrames)
-            if wantsPreview() {
-                progress.colorized = context.createCGImage(CIImage(cvPixelBuffer: out), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(out), height: CVPixelBufferGetHeight(out)))
-                let source = CIImage(cvPixelBuffer: item.frame)
-                let h = Int(source.extent.height), cropH = CVPixelBufferGetHeight(out)
-                // Core Image's y runs bottom-up: the same rows the crop kept.
-                progress.original = context.createCGImage(source, from: CGRect(x: 0, y: h - top - cropH, width: Int(source.extent.width), height: cropH))
-            }
-            onProgress(progress)
-            // Frames more than 3 behind the next one to write are no longer needed.
-            while first < written - 3 { window.removeFirst(); first += 1 }
+            nextToWrite = index + 1
+            while first < nextToWrite - 3 { window.removeFirst(); first += 1 }
         }
 
-        while !finishedReading {
-            if isCancelled { throw JobError.stopped }
-            try autoreleasepool {
-                guard let sample = videoOut.copyNextSampleBuffer() else {
-                    finishedReading = true
-                    return
+        do {
+            var finishedReading = false
+            while !finishedReading {
+                if isCancelled { stopped = true; break }
+                try autoreleasepool {
+                    guard let sample = videoOut.copyNextSampleBuffer() else { finishedReading = true; return }
+                    guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
+                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                    // Frames just outside the piece are colored too: they lend their color to the steadying at the joins.
+                    let map = try colorizer.colorMap(for: frame)
+                    window.append(Pending(frame: frame, time: time, map: map))
+                    if first + window.count - 1 >= nextToWrite + 3 { try handle(nextToWrite) }
                 }
-                guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
-                let map = try colorizer.colorMap(for: frame)
-                window.append(Pending(frame: frame, time: CMSampleBufferGetPresentationTimeStamp(sample), map: map))
-                // Frame `written` can go once the 3 after it are in.
-                if first + window.count - 1 >= written + 3 { try write(written) }
+            }
+            if !stopped && reader.status == .failed { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
+            // The frames still waiting have every neighbour they'll get.
+            while nextToWrite < first + window.count {
+                try autoreleasepool { try handle(nextToWrite) }
+            }
+        } catch {
+            reader.cancelReading(); writer.cancelWriting()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        reader.cancelReading()
+
+        guard let firstWritten, let lastWritten else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        let frameLength = CMTime(seconds: 1 / info.fps, preferredTimescale: 600)
+        let length = lastWritten + frameLength - firstWritten
+        videoIn.markAsFinished()
+        writer.endSession(atSourceTime: length)
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: url)
+            throw JobError.writeFailed(writer.error?.localizedDescription ?? "unknown")
+        }
+        // A stopped piece ends where its frames end; a whole one ends exactly where the next begins.
+        let pieceLength = stopped ? length.seconds : end - start
+        return Piece(file: file, start: start, length: pieceLength)
+    }
+
+    // MARK: Joining
+
+    /// Joins the pieces with the original's sound, subtitles and every other track into `destination`, copied as they
+    /// are. Returns notes for anything that couldn't come along.
+    static func assemble(source: URL, pieces: [Piece], workFolder: URL, into destination: URL) async throws -> [String] {
+        let original = AVURLAsset(url: source)
+        let composition = AVMutableComposition()
+        guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw JobError.writeFailed("the picture track couldn't be made")
+        }
+        var transformSet = false
+        for piece in pieces {
+            let asset = AVURLAsset(url: workFolder.appendingPathComponent(piece.file))
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw JobError.writeFailed("a piece is missing its picture") }
+            let range = try await track.load(.timeRange)
+            try video.insertTimeRange(range, of: track, at: CMTime(seconds: piece.start, preferredTimescale: 600))
+            if !transformSet { video.preferredTransform = try await track.load(.preferredTransform); transformSet = true }
+        }
+        let duration = try await original.load(.duration)
+        var notes: [String] = []
+        for track in try await original.load(.tracks) where track.mediaType != .video {
+            guard let added = composition.addMutableTrack(withMediaType: track.mediaType, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                notes.append("A \(track.mediaType == .audio ? "sound" : "subtitle") track couldn't be carried over."); continue
+            }
+            do {
+                try added.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
+                added.languageCode = try? await track.load(.languageCode)
+                added.extendedLanguageTag = try? await track.load(.extendedLanguageTag)
+            } catch {
+                composition.removeTrack(added)
+                notes.append("A \(track.mediaType == .audio ? "sound" : "subtitle") track couldn't be carried over.")
             }
         }
-        if reader.status == .failed { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
-        while written < first + window.count {
-            if isCancelled { throw JobError.stopped }
-            try autoreleasepool { try write(written) }
+
+        try? FileManager.default.removeItem(at: destination)
+        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw JobError.writeFailed("the pieces couldn't be joined")
         }
-        videoIn.markAsFinished()
+        do {
+            try await export.export(to: destination, as: fileType(for: destination))
+        } catch {
+            throw JobError.writeFailed(error.localizedDescription)
+        }
+        return notes
     }
 
     private static func pixelAspect(_ format: CMFormatDescription?) -> (ratio: Double, h: Int, v: Int) {

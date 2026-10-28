@@ -40,6 +40,12 @@ struct QueueItem: Codable, Identifiable, Equatable {
     /// Where the color copy was saved, for the list and the notification.
     var savedName: String?
     var savedBookmark: Data?
+    /// The finished pieces of the color picture so far (MovieJob) — what Start picks up from.
+    var pieces: [Piece]?
+    /// Where the reframe crop was at the end of the last piece.
+    var cropTop: Int?
+    /// Reframe as it was when this video started — kept for the rest of it, so a resumed movie is all one shape.
+    var reframe: Bool?
 
     var colorizedName: String {
         let url = URL(fileURLWithPath: name)
@@ -55,8 +61,9 @@ final class QueueStore {
     private(set) var progress: Double = 0
     private(set) var framesDone = 0
     private(set) var totalFrames = 0
-    /// When the current video started, for the time-left estimate.
-    private(set) var jobStarted = Date()
+    /// Recent (time, frame) readings — the time left comes from the last minute's pace, not from the start, which
+    /// included loading the model. His catch, 2026-10-28: the screen said 12½ hours when the measured pace meant 6½.
+    @ObservationIgnored private var paceSamples: [(Date, Int)] = []
     private(set) var previewColor: CGImage?
     private(set) var previewOriginal: CGImage?
     private(set) var isRunning = false
@@ -69,27 +76,33 @@ final class QueueStore {
     @ObservationIgnored private var job: MovieJob?
     @ObservationIgnored private var colorizer: Colorizer?
     @ObservationIgnored private var retryTimer: Timer?
-    @ObservationIgnored private var lastPreview = Date.distantPast
     #if os(macOS)
     @ObservationIgnored private var activity: NSObjectProtocol?
     #endif
 
     var current: QueueItem? { items.first { $0.status == .working || $0.status == .saving } }
-    /// Seconds left on the current video, from the pace so far — nil until there is a pace to go by.
+    /// Seconds left on the current video at the recent pace — nil until there are 20 seconds of pace to go by.
     var secondsLeft: Double? {
-        let elapsed = Date().timeIntervalSince(jobStarted)
-        guard framesDone >= 10, elapsed > 5, totalFrames > framesDone else { return nil }
-        return elapsed / Double(framesDone) * Double(totalFrames - framesDone)
+        guard let oldest = paceSamples.first, let newest = paceSamples.last, totalFrames > framesDone else { return nil }
+        let seconds = newest.0.timeIntervalSince(oldest.0), frames = newest.1 - oldest.1
+        guard seconds >= 20, frames > 0 else { return nil }
+        return seconds / Double(frames) * Double(totalFrames - framesDone)
+    }
+
+    private func notePace(_ frame: Int) {
+        let now = Date()
+        paceSamples.append((now, frame))
+        paceSamples.removeAll { now.timeIntervalSince($0.0) > 60 }
     }
 
     var hasWaiting: Bool { items.contains { $0.status == .waiting } }
 
     init() {
         load()
-        // A job that was running when the app last quit starts again from the beginning.
+        // A job that was running when the app last quit carries on from its last finished piece.
         for i in items.indices where items[i].status == .working || items[i].status == .saving {
             items[i].status = .waiting
-            items[i].message = nil
+            items[i].message = (items[i].pieces?.isEmpty ?? true) ? nil : "The app closed while this was colorizing. Start picks up where it left off."
         }
         save()
         retryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -138,8 +151,13 @@ final class QueueStore {
     func remove(_ item: QueueItem) {
         guard item.status != .working, item.status != .saving else { return }
         if let local = item.localFile { try? FileManager.default.removeItem(at: Self.workFolder.appendingPathComponent(local)) }
+        removePieces(item.pieces)
         items.removeAll { $0.id == item.id }
         save()
+    }
+
+    private func removePieces(_ pieces: [Piece]?) {
+        for piece in pieces ?? [] { try? FileManager.default.removeItem(at: Self.workFolder.appendingPathComponent(piece.file)) }
     }
 
     func clearFinished() {
@@ -162,7 +180,7 @@ final class QueueStore {
 
     func start() {
         guard !isRunning else { return }
-        for i in items.indices where items[i].status == .stopped { items[i].status = .waiting; items[i].message = nil }
+        for i in items.indices where items[i].status == .stopped { items[i].status = .waiting }
         isRunning = true
         keepAwake(true)
         NotificationRelay.askPermission()
@@ -198,7 +216,8 @@ final class QueueStore {
         progress = 0
         framesDone = 0
         totalFrames = 0
-        jobStarted = Date()
+        paceSamples = []
+        if items[i].reframe == nil { items[i].reframe = reframeOn }
         save()
 
         guard let source = Bookmarks.resolve(items[i].fileBookmark) else {
@@ -221,9 +240,9 @@ final class QueueStore {
         }
         guard let colorizer else { return false }
 
-        let localName = id.uuidString + "." + (URL(fileURLWithPath: items[i].colorizedName).pathExtension)
-        let local = Self.workFolder.appendingPathComponent(localName)
-        let job = MovieJob(source: source, destination: local, reframe: reframeOn)
+        let item = items[i]
+        let job = MovieJob(source: source, workFolder: Self.workFolder, reframe: item.reframe ?? reframeOn,
+                           pieces: item.pieces ?? [], cropTop: item.cropTop)
         // Read on the job's thread, so through the lock — not the main-actor store (that crashed, 2026-10-28).
         let flag = previewFlag
         job.wantsPreview = { flag.value }
@@ -234,6 +253,7 @@ final class QueueStore {
                     self.progress = update.fraction
                     self.framesDone = update.framesDone
                     self.totalFrames = update.totalFrames
+                    self.notePace(update.framesDone)
                     if let color = update.colorized {
                         self.previewColor = color
                         self.previewOriginal = update.original
@@ -241,14 +261,29 @@ final class QueueStore {
                 }
             }
         }
+        // Each finished piece is written down at once — that is what survives a Stop, a crash or a closed app.
+        // Synchronous, so the store's list and the job's list never disagree (the job's thread waits a moment for main).
+        job.onPiece = { [weak self] piece, top in
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    guard let self, let i = self.index(id) else { return }
+                    self.items[i].pieces = (self.items[i].pieces ?? []) + [piece]
+                    self.items[i].cropTop = top
+                    self.save()
+                }
+            }
+        }
         self.job = job
 
         do {
-            try await Task.detached(priority: .userInitiated) { try await job.run(colorizer: colorizer) }.value
+            try await Task.detached(priority: .userInitiated) { try await job.makePieces(colorizer: colorizer) }.value
         } catch JobError.stopped {
             self.job = nil
-            try? FileManager.default.removeItem(at: local)
-            if let i = index(id) { items[i].status = .stopped; items[i].message = "Stopped — it will start from the beginning next time." }
+            if let i = index(id) {
+                items[i].status = .stopped
+                let percent = Int((progress * 100).rounded(.down))
+                items[i].message = "Stopped at \(percent)% — Start picks up where it left off."
+            }
             save()
             return false
         } catch {
@@ -257,10 +292,28 @@ final class QueueStore {
         }
         self.job = nil
 
+        // Every piece is made: join them with the original's sound and subtitles into the finished file.
         guard let i = index(id) else { return false }
-        items[i].localFile = localName
         items[i].status = .saving
-        items[i].message = job.notes.isEmpty ? nil : job.notes.joined(separator: " ")
+        items[i].pieces = job.pieces
+        save()
+        let localName = id.uuidString + "." + (URL(fileURLWithPath: items[i].colorizedName).pathExtension)
+        let local = Self.workFolder.appendingPathComponent(localName)
+        let pieces = job.pieces
+        let notes: [String]
+        do {
+            notes = try await MovieJob.assemble(source: source, pieces: pieces, workFolder: Self.workFolder, into: local)
+        } catch {
+            // The pieces are kept, so nothing is lost; Start tries the join again.
+            if let i = index(id) { items[i].status = .stopped; items[i].message = "Joining the pieces failed (\(error.localizedDescription)). Start tries again." }
+            save()
+            return false
+        }
+        removePieces(pieces)
+        guard let i = index(id) else { return false }
+        items[i].pieces = nil
+        items[i].localFile = localName
+        items[i].message = notes.isEmpty ? nil : notes.joined(separator: " ")
         save()
         await moveIntoPlace(id)
         return true

@@ -23,14 +23,18 @@ final class Reframer {
     private var counter = 0
 
     /// Nil when the picture is already 16:9 or wider. `pixelAspect` is the width of one pixel over its height.
-    init?(width: Int, height: Int, pixelAspect: Double) {
+    /// `startTop` carries the crop over from an earlier run, so a resumed movie doesn't jump back to the middle.
+    init?(width: Int, height: Int, pixelAspect: Double, startTop: Int? = nil) {
         let wanted = Int((Double(width) * pixelAspect * 9 / 16).rounded()) & ~1
         guard wanted < height - 1 else { return nil }
         cropHeight = wanted
         frameHeight = height
-        top = Double(height - wanted) / 2
+        top = startTop.map { Double(min(max($0, 0), height - wanted)) } ?? Double(height - wanted) / 2
         target = top
     }
+
+    /// Where the crop is now.
+    var currentTop: Int { min(max(Int(top.rounded()) & ~1, 0), frameHeight - cropHeight) }
 
     /// The first row of the crop for this frame.
     func cropTop(for frame: CVPixelBuffer) -> Int {

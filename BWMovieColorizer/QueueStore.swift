@@ -57,7 +57,9 @@ final class QueueStore {
     private(set) var previewOriginal: CGImage?
     private(set) var isRunning = false
     /// Read by the running job once per frame.
-    var previewOn = true
+    var previewOn = true { didSet { previewFlag.value = previewOn } }
+    /// Preview on/off as the running job reads it — from its own thread, so it can't touch the store itself.
+    @ObservationIgnored private let previewFlag = LockedFlag(true)
     var reframeOn = false
 
     @ObservationIgnored private var job: MovieJob?
@@ -208,10 +210,9 @@ final class QueueStore {
         let localName = id.uuidString + "." + (URL(fileURLWithPath: items[i].colorizedName).pathExtension)
         let local = Self.workFolder.appendingPathComponent(localName)
         let job = MovieJob(source: source, destination: local, reframe: reframeOn)
-        job.wantsPreview = { [weak self] in
-            // Read off the main thread: a stale answer for one frame is harmless.
-            MainActor.assumeIsolated { self?.previewOn ?? false }
-        }
+        // Read on the job's thread, so through the lock — not the main-actor store (that crashed, 2026-10-28).
+        let flag = previewFlag
+        job.wantsPreview = { flag.value }
         job.onProgress = { [weak self] update in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -371,6 +372,17 @@ final class QueueStore {
     private func save() {
         try? FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
         try? JSONEncoder().encode(items).write(to: Self.queueFile, options: .atomic)
+    }
+}
+
+/// A yes/no that any thread may read and write.
+final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Bool
+    init(_ value: Bool) { stored = value }
+    var value: Bool {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
 

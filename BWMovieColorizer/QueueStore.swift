@@ -97,7 +97,9 @@ final class QueueStore {
         paceSamples.removeAll { now.timeIntervalSince($0.0) > 60 }
     }
 
-    var hasWaiting: Bool { items.contains { $0.status == .waiting } }
+    /// Something Start would pick up. A STOPPED video counts — start() turns it back to waiting. Build 7 caught it: after
+    /// Stop, Start was grayed out and the movie couldn't be resumed from the window.
+    var hasWaiting: Bool { items.contains { $0.status == .waiting || $0.status == .stopped } }
 
     init() {
         load()

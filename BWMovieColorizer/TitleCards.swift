@@ -308,7 +308,6 @@ final class TitleCards {
 
         struct Plan { let text: String; let rect: CGRect; let color: CGColor }
         var plans: [Plan] = []
-        var mask = [Bool](repeating: false, count: w * h)
         for line in lines where line.text.contains(where: \.isLetter) {
             // Vision's box, in pixels, top-left origin, a little larger so the letters' edges are inside it.
             let pad = line.box.height * Double(h) * 0.2
@@ -338,55 +337,21 @@ final class TitleCards {
             let lift = min(2, core.level / max(body.level, 1))
             let ink = (b: min(255, body.b * lift), g: min(255, body.g * lift), r: min(255, body.r * lift))
 
-            // The letters and their soft glow are marked to be filled in.
-            let cut = back.level + (core.level - back.level) * 0.15
-            for (lv, i) in levels where lv > cut {
-                let p = i / 4, px = p % w, py = p / w
-                for dy in -2...2 {
-                    for dx in -2...2 {
-                        let x = px + dx, y = py + dy
-                        if x >= 0, x < w, y >= 0, y < h { mask[y * w + x] = true }
-                    }
-                }
-            }
             plans.append(Plan(text: line.text, rect: rect.insetBy(dx: pad, dy: pad),
                               color: CGColor(srgbRed: CGFloat(ink.r / 255), green: CGFloat(ink.g / 255), blue: CGFloat(ink.b / 255), alpha: 1)))
         }
         guard !plans.isEmpty else { return nil }
 
-        // Fill each marked run from the unmarked pixels either side of it — the card's own texture, not a flat block.
-        for y in 0..<h {
-            var x = 0
-            while x < w {
-                guard mask[y * w + x] else { x += 1; continue }
-                var end = x
-                while end < w && mask[y * w + end] { end += 1 }
-                let l = x - 1, r = end
-                for fx in x..<end {
-                    let t: Float = r >= w ? 0 : l < 0 ? 1 : Float(fx - l) / Float(r - l)
-                    for c in 0..<3 {
-                        let a = l >= 0 ? Float(pixels[(y * w + l) * 4 + c]) : Float(pixels[(y * w + min(r, w - 1)) * 4 + c])
-                        let b = r < w ? Float(pixels[(y * w + r) * 4 + c]) : a
-                        pixels[(y * w + fx) * 4 + c] = UInt8(a * (1 - t) + b * t)
-                    }
-                }
-                x = end
-            }
-        }
-
-        guard let context = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
-        context.setShouldAntialias(true)
-        context.setShouldSmoothFonts(true)
+        // REM  His word, build 23: "the background can be blank because its a weird background image" — and his first
+        // REM  ask was "a black background and the same text color". The card becomes plain black; its words are drawn
+        // REM  on it last (drawLines), in their own ink color. (The fill that smeared the art sideways is gone.)
         // One size for the card, as a title writer would set it; a line too long for its place is set a little smaller.
         let texts = plans.map { quotes($0.text) }
         let fits = zip(plans, texts).map { fit($1, in: $0.rect) }
         let size = fits.sorted()[fits.count / 2]
         let drawn = zip(zip(plans, texts), fits).map { CardLine(text: $0.1, rect: $0.0.rect, size: min(size, $1), color: $0.0.color) }
-        guard let image = context.makeImage() else { return nil }
-        return (CIImage(cgImage: image), drawn)
+        let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+        return (black, drawn)
     }
 
     /// Draws a card's words onto the finished frame `out` (BGRA). `place` takes a point on the original frame (pixels,
@@ -404,13 +369,19 @@ final class TitleCards {
         context.setShouldAntialias(true)
         context.setShouldSmoothFonts(true)
         let centers = lines.map { place(CGPoint(x: $0.rect.midX, y: $0.rect.midY)) }
+        // REM  His catch, build 23: "they are not in colums". A line on the left half of the card keeps its LEFT edge,
+        // REM  one on the right half its RIGHT edge, one across the middle stays centered — so a cast list's names and
+        // REM  actors stay in straight columns and a title stays centered.
+        let cardMid = (lines.map(\.rect.minX).min()! + lines.map(\.rect.maxX).max()!) / 2
+        let lefts = lines.map { place(CGPoint(x: $0.rect.minX, y: $0.rect.midY)).x }
+        let rights = lines.map { place(CGPoint(x: $0.rect.maxX, y: $0.rect.midY)).x }
         let tops = zip(lines, centers).map { $1.y - $0.size * 0.7 }, bottoms = zip(lines, centers).map { $1.y + $0.size * 0.7 }
         let margin = Double(h) * 0.04
         let low = tops.min() ?? 0, high = bottoms.max() ?? Double(h)
         let room = Double(h) - 2 * margin
         let squeeze = min(1, room / max(high - low, 1))
         let middle = (low + high) / 2
-        for (line, center) in zip(lines, centers) {
+        for (k, (line, center)) in zip(lines, centers).enumerated() {
             var y = Double(h) / 2 + (center.y - middle) * squeeze
             if squeeze == 1 { y = min(max(center.y, margin + line.size * 0.7), Double(h) - margin - line.size * 0.7) }
             let font = CTFontCreateWithName(fontName, line.size * squeeze, nil)
@@ -422,7 +393,12 @@ final class TitleCards {
                 drawn = Self.line(line.text, font: smaller, color: line.color)
                 width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
             }
-            let x = min(max(center.x - width / 2, Double(w) * 0.03), Double(w) * 0.97 - width)
+            let slack = line.rect.width * 0.1
+            let start: Double
+            if line.rect.maxX < cardMid + slack { start = lefts[k] }                 // left column
+            else if line.rect.minX > cardMid - slack { start = rights[k] - width }   // right column
+            else { start = center.x - width / 2 }                                   // across the middle
+            let x = min(max(start, Double(w) * 0.03), Double(w) * 0.97 - width)
             let cap = CTFontGetCapHeight(font)
             // CoreGraphics counts from the bottom.
             context.textPosition = CGPoint(x: x, y: Double(h) - y - cap / 2)

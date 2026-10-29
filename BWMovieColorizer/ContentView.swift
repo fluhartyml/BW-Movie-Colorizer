@@ -128,7 +128,7 @@ struct ContentView: View {
                 Label {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Title Cards")
-                        Text("Narration").font(.appDetail)
+                        Text("Narration")   // same size and weight as Title Cards (his ask, build 16)
                     }
                 } icon: { Image(systemName: "text.bubble") }
             }

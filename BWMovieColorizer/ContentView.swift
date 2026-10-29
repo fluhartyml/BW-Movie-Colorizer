@@ -315,7 +315,11 @@ private struct QueueList: View {
 
     private func describe(_ item: QueueItem) -> String {
         // REM: A done row never shows an old message (build 9 kept "Choose this video's folder…").
-        if item.status == .done { return item.folderBookmark == nil ? "Saved next to the original" : "Saved in the folder you chose" }
+        // REM: His ask 2026-10-29: "\"folder you chose\" should be the path the file was actually saved to".
+        if item.status == .done {
+            guard let saved = item.savedBookmark.flatMap({ Bookmarks.resolve($0) }) else { return "Saved" }
+            return "Saved in " + (saved.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        }
         if let message = item.message { return message }
         switch item.status {
         case .waiting: return "Waiting"

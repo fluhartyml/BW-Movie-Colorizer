@@ -37,6 +37,16 @@ struct ColorAdjustView: View {
                         Text(name).font(.appHeadline).multilineTextAlignment(.center)
                     }
                     pictures(wide: geo.size.width >= 700)
+                    // REM: His preset, 2026-10-29 ("yes make it a preset"): one click sets the look; the sliders still fine-tune.
+                    Button {
+                        adjust = adjust.isGolden ? .normal : .goldenCinemaAge
+                    } label: {
+                        Label("Golden Cinema Age", systemImage: adjust.isGolden ? "checkmark.circle.fill" : "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(adjust.isGolden ? .orange : .accentColor)
+                    .font(.appHeadline)
+                    .help("Rich color and deep contrast, in the style of 1930s and 1940s color films. Click again to go back to Normal.")
                     VStack(spacing: 24) {
                         AdjustSlider(title: "Color strength", less: "Grayer", more: "Bolder", value: $adjust.strength)
                         AdjustSlider(title: "Contrast", less: "Softer", more: "Punchier", value: $adjust.contrast)

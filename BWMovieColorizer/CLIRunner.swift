@@ -16,6 +16,7 @@
 // REM  --stop-at 0.5  stops half way, then starts a NEW job from the pieces kept — the resume path, end to end.
 // REM  --strength N --contrast N --brightness N   the color sliders, each −1…1 (0 = Normal).
 // REM  --title-cards   title cards kept in their own color, redrawn sharp, story cards read aloud (TitleCards, Narration).
+// REM  --16x9 / --4x3   Anamorphic output shape (bars trimmed, then stretched or squeezed). --golden  Golden Cinema Age.
 // REM  --samples FOLDER   writes the three sample frames ColorAdjustView shows, as PNGs, painted with those sliders.
 //
 
@@ -30,14 +31,16 @@ enum CLIRunner {
         func value(_ name: String) -> Double? { args.firstIndex(of: name).flatMap { args.count > $0 + 1 ? Double(args[$0 + 1]) : nil } }
         let source = URL(fileURLWithPath: args[flag + 1]), destination = URL(fileURLWithPath: args[flag + 2])
         let work = destination.deletingLastPathComponent()
+        let widescreen: Bool? = args.contains("--16x9") ? true : args.contains("--4x3") ? false : nil
         let reframe = args.contains("--reframe"), preview = args.contains("--preview"), cards = args.contains("--title-cards")
         let stopAt = value("--stop-at")
         let started = Date()
-        let adjust = ColorAdjustments(strength: value("--strength") ?? 0, contrast: value("--contrast") ?? 0,
+        var adjust = ColorAdjustments(strength: value("--strength") ?? 0, contrast: value("--contrast") ?? 0,
                                       brightness: value("--brightness") ?? 0)
+        if args.contains("--golden") { adjust = .goldenCinemaAge }
 
         func makeJob(_ pieces: [Piece], _ top: Int?, _ spoken: [SpokenCard] = []) -> MovieJob {
-            let job = MovieJob(source: source, workFolder: work, reframe: reframe, adjustments: adjust, titleCards: cards,
+            let job = MovieJob(source: source, workFolder: work, reframe: reframe, widescreen: widescreen, adjustments: adjust, titleCards: cards,
                                spoken: spoken, pieces: pieces, cropTop: top)
             if let piece = value("--piece") { job.pieceLength = piece }
             job.wantsPreview = { preview }

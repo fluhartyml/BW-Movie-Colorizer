@@ -52,6 +52,8 @@ struct QueueItem: Codable, Identifiable, Equatable {
     var colors: ColorAdjustments?
     /// Title cards on or off as it was when this video started — fixed for the rest of it, like Reframe.
     var titleCards: Bool?
+    /// Anamorphic output shape as it was when this video started: true 16:9, false 4:3. Nil on a movie started before it.
+    var widescreen: Bool?
     /// The cards to read aloud, found so far (TitleCards) — kept so a resumed movie still reads the early ones.
     var spoken: [SpokenCard]?
 
@@ -79,8 +81,8 @@ final class QueueStore {
     var previewOn = true { didSet { previewFlag.value = previewOn } }
     /// Preview on/off as the running job reads it — from its own thread, so it can't touch the store itself.
     @ObservationIgnored private let previewFlag = LockedFlag(true)
-    var reframeOn = false
     var titleCardsOn = true
+    var widescreenOn = true
 
     @ObservationIgnored private var job: MovieJob?
     @ObservationIgnored private var colorizer: Colorizer?
@@ -261,7 +263,9 @@ final class QueueStore {
         framesDone = 0
         totalFrames = 0
         paceSamples = []
-        if items[i].reframe == nil { items[i].reframe = reframeOn }
+        // A movie begun before Anamorphic keeps its Reframe setting; anything new gets the Anamorphic shape.
+        if items[i].reframe == nil && (items[i].pieces ?? []).isEmpty { items[i].reframe = false }
+        if items[i].widescreen == nil && (items[i].pieces ?? []).isEmpty { items[i].widescreen = widescreenOn }
         if items[i].titleCards == nil { items[i].titleCards = titleCardsOn }
         save()
 
@@ -286,7 +290,7 @@ final class QueueStore {
         guard let colorizer else { return false }
 
         let item = items[i]
-        let job = MovieJob(source: source, workFolder: Self.workFolder, reframe: item.reframe ?? reframeOn,
+        let job = MovieJob(source: source, workFolder: Self.workFolder, reframe: item.reframe ?? false, widescreen: item.widescreen,
                            adjustments: item.colors ?? .normal, titleCards: item.titleCards ?? titleCardsOn,
                            spoken: item.spoken ?? [], pieces: item.pieces ?? [], cropTop: item.cropTop)
         // Read on the job's thread, so through the lock — not the main-actor store (that crashed, 2026-10-28).

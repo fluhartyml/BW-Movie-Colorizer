@@ -46,8 +46,14 @@ struct ColorAdjustments: Codable, Equatable {
     var strength = 0.0
     var contrast = 0.0
     var brightness = 0.0
+    /// The Golden Cinema Age look (his preset, 2026-10-29: "where the color doesnt look dull or washed out" — "it seems
+    /// like its HDR almost"). Nil is off; optional so movies saved before it still load.
+    var golden: Bool?
 
     static let normal = ColorAdjustments()
+    /// The preset's starting point — the sliders still move from here.
+    static let goldenCinemaAge = ColorAdjustments(strength: 0.3, contrast: 0.25, brightness: 0.05, golden: true)
+    var isGolden: Bool { golden == true }
     var isNormal: Bool { self == .normal }
 
     /// What the model's a and b are multiplied by.
@@ -55,10 +61,13 @@ struct ColorAdjustments: Codable, Equatable {
 
     /// Linear lightness in 4096 steps → the adjusted linear lightness; nil when Contrast and Brightness are both at rest.
     var lightnessCurve: [Float]? {
-        guard contrast != 0 || brightness != 0 else { return nil }
+        guard contrast != 0 || brightness != 0 || isGolden else { return nil }
         let k = Float(1 + 0.5 * contrast), offset = Float(0.2 * brightness)
+        let golden = isGolden
         return (0...4095).map { i in
-            let e = Lab.encode(Float(i) / 4095)
+            var e = Lab.encode(Float(i) / 4095)
+            // Golden Cinema Age: an S-curve — deeper shadows, brighter highlights — the rich look of three-strip prints.
+            if golden { e -= 0.07 * sinf(2 * .pi * e) }
             return Lab.decode(max(0, min(1, (e - 0.5) * k + 0.5 + offset)))
         }
     }
@@ -170,6 +179,7 @@ final class Colorizer {
         // Which column of the 512-wide color map each picture column takes (nearest neighbour).
         let mapX = (0..<w).map { min(n - 1, $0 * n / w) }
         let scale = adjust.colorScale
+        let golden = adjust.isGolden
         let curve = adjust.lightnessCurve ?? []
         let curved = !curve.isEmpty
 
@@ -185,7 +195,15 @@ final class Colorizer {
                         var lum = Lab.luminance(b: s[p], g: s[p + 1], r: s[p + 2])
                         if curved { lum = curve[min(4095, Int(lum * 4095 + 0.5))] }
                         let m = my + mapX[x]
-                        let (r, g, bl) = Lab.rgb(luminance: lum, a: a[m] * scale, b: b[m] * scale)
+                        var ca = a[m] * scale, cb = b[m] * scale
+                        if golden {
+                            // Rich, never washed out: faint color is lifted most, strong color a little, and a touch of warmth.
+                            let chroma = (ca * ca + cb * cb).squareRoot()
+                            let lift = 1.3 + 0.5 * max(0, 1 - chroma / 35)
+                            ca *= lift
+                            cb = cb * lift + 3
+                        }
+                        let (r, g, bl) = Lab.rgb(luminance: lum, a: ca, b: cb)
                         d[p] = bl; d[p + 1] = g; d[p + 2] = r; d[p + 3] = 255
                     }
                 }

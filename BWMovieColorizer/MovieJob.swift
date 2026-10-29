@@ -64,6 +64,8 @@ final class MovieJob {
     let source: URL
     let workFolder: URL
     let reframe: Bool
+    /// Anamorphic: the output shape — true 16:9, false 4:3, nil for a movie started before Anamorphic (kept as it was).
+    let widescreen: Bool?
     /// The user's sliders for this movie — fixed for the whole movie, like Reframe.
     let adjustments: ColorAdjustments
     /// Title cards kept uncolored, redrawn sharp, and story cards read aloud (TitleCards). His idea, 2026-10-29.
@@ -83,13 +85,14 @@ final class MovieJob {
     private var cancelled = false
     private let lock = NSLock()
 
-    init(source: URL, workFolder: URL, reframe: Bool, adjustments: ColorAdjustments = .normal, titleCards: Bool = false,
+    init(source: URL, workFolder: URL, reframe: Bool, widescreen: Bool? = nil, adjustments: ColorAdjustments = .normal, titleCards: Bool = false,
          spoken: [SpokenCard] = [], pieces: [Piece] = [], cropTop: Int? = nil) {
         self.titleCards = titleCards
         self.spoken = spoken
         self.source = source
         self.workFolder = workFolder
         self.reframe = reframe
+        self.widescreen = widescreen
         self.adjustments = adjustments
         self.pieces = pieces
         self.cropTop = cropTop
@@ -153,7 +156,13 @@ final class MovieJob {
                           height: stored.map { Int($0.height) } ?? Int(size.height),
                           transform: try await track.load(.preferredTransform),
                           pixelAspect: Self.pixelAspect(format))
-        let reframer = reframe ? Reframer(width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio, startTop: cropTop) : nil
+        // Anamorphic reshapes the whole picture; the older face-following crop only runs for a movie started with it.
+        var shape: Anamorphic?
+        if let widescreen {
+            shape = await Anamorphic.plan(for: asset, width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio,
+                                          target: widescreen ? 16.0 / 9 : 4.0 / 3)
+        }
+        let reframer = reframe && widescreen == nil ? Reframer(width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio, startTop: cropTop) : nil
 
         while true {
             let start = pieces.last.map { $0.start + $0.length } ?? 0
@@ -162,7 +171,7 @@ final class MovieJob {
             if isCancelled { throw JobError.stopped }
             let end = min(info.duration, start + pieceLength)
             let file = "piece-\(UUID().uuidString).mov"
-            let made = try writePiece(info, from: start, to: end, file: file, reframer: reframer, colorizer: colorizer)
+            let made = try writePiece(info, from: start, to: end, file: file, reframer: reframer, shape: shape, colorizer: colorizer)
             cropTop = reframer?.currentTop
             if let made {
                 pieces.append(made)
@@ -183,9 +192,10 @@ final class MovieJob {
 
     /// One piece: frames from `start` up to `end`. Returns nil if stopped before any frame was written.
     private func writePiece(_ info: Source, from start: Double, to end: Double, file: String, reframer: Reframer?,
-                            colorizer: Colorizer) throws -> Piece? {
+                            shape: Anamorphic?, colorizer: Colorizer) throws -> Piece? {
         let url = workFolder.appendingPathComponent(file)
-        let outHeight = reframer?.cropHeight ?? info.height
+        let outWidth = shape?.outWidth ?? info.width
+        let outHeight = shape?.outHeight ?? reframer?.cropHeight ?? info.height
         let margin = 4 / info.fps   // a few frames either side, for the color steadying
 
         let reader: AVAssetReader
@@ -200,12 +210,13 @@ final class MovieJob {
         do { writer = try AVAssetWriter(outputURL: url, fileType: .mov) } catch { throw JobError.writeFailed(error.localizedDescription) }
         var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: info.width,
+            AVVideoWidthKey: outWidth,
             AVVideoHeightKey: outHeight,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.videoBitRate(width: info.width, height: outHeight, fps: info.fps),
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.videoBitRate(width: outWidth, height: outHeight, fps: info.fps),
                                               AVVideoExpectedSourceFrameRateKey: info.fps],
         ]
-        if info.pixelAspect.ratio != 1 {
+        // An anamorphic picture is made with square pixels.
+        if info.pixelAspect.ratio != 1 && shape == nil {
             settings[AVVideoPixelAspectRatioKey] = [AVVideoPixelAspectRatioHorizontalSpacingKey: info.pixelAspect.h,
                                                     AVVideoPixelAspectRatioVerticalSpacingKey: info.pixelAspect.v]
         }
@@ -214,7 +225,7 @@ final class MovieJob {
         videoIn.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: info.width,
+            kCVPixelBufferWidthKey as String: outWidth,
             kCVPixelBufferHeightKey as String: outHeight,
         ])
         writer.add(videoIn)
@@ -224,6 +235,13 @@ final class MovieJob {
         writer.startSession(atSourceTime: .zero)
 
         let context = CIContext()
+        // With Anamorphic, each frame is painted full size here first, then reshaped into the output.
+        var full: CVPixelBuffer?
+        if shape != nil {
+            CVPixelBufferCreate(nil, info.width, info.height, kCVPixelFormatType_32BGRA,
+                                [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary, &full)
+            guard full != nil else { throw JobError.writeFailed("no picture buffer") }
+        }
         let cards = titleCards ? TitleCards(fps: info.fps, spoken: spoken) : nil
         defer { if let cards { cards.finish(); spoken = cards.spoken } }
         let totalFrames = max(1, Int((info.duration * info.fps).rounded()))
@@ -247,16 +265,18 @@ final class MovieJob {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
                 guard let out else { throw JobError.writeFailed("no picture buffer") }
                 let top = reframer?.cropTop(for: item.frame) ?? 0
+                let target = full ?? out
                 if case .card(let card) = cards?.look(item.frame, at: item.time.seconds) ?? .scene {
                     // A title card: its own color, never the model's — the rows the crop keeps, top row first.
-                    let h = card.extent.height, outH = CGFloat(CVPixelBufferGetHeight(out))
+                    let h = card.extent.height, outH = CGFloat(CVPixelBufferGetHeight(target))
                     let shown = card.cropped(to: CGRect(x: 0, y: h - CGFloat(top) - outH, width: card.extent.width, height: outH))
                         .transformed(by: CGAffineTransform(translationX: 0, y: -(h - CGFloat(top) - outH)))
-                    context.render(shown, to: out, bounds: CGRect(x: 0, y: 0, width: card.extent.width, height: outH),
+                    context.render(shown, to: target, bounds: CGRect(x: 0, y: 0, width: card.extent.width, height: outH),
                                    colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
                 } else {
-                    Colorizer.paint(item.frame, with: map, cropTop: top, into: out, adjust: adjustments)
+                    Colorizer.paint(item.frame, with: map, cropTop: top, into: target, adjust: adjustments)
                 }
+                if let shape, let full { shape.apply(full, into: out) }
                 while !videoIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
                 let base = firstWritten ?? item.time
                 guard adaptor.append(out, withPresentationTime: item.time - base) else {
@@ -271,7 +291,8 @@ final class MovieJob {
                 if wantsPreview() {
                     progress.colorized = context.createCGImage(CIImage(cvPixelBuffer: out), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(out), height: CVPixelBufferGetHeight(out)))
                     let original = CIImage(cvPixelBuffer: item.frame)
-                    let h = Int(original.extent.height), cropH = CVPixelBufferGetHeight(out)
+                    // With Anamorphic the original is shown whole, as it is.
+                    let h = Int(original.extent.height), cropH = shape == nil ? CVPixelBufferGetHeight(out) : h
                     // Core Image's y runs bottom-up: the same rows the crop kept.
                     progress.original = context.createCGImage(original, from: CGRect(x: 0, y: h - top - cropH, width: Int(original.extent.width), height: cropH))
                 }

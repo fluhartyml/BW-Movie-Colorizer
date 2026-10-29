@@ -22,8 +22,8 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Environment(QueueStore.self) private var queue
     @AppStorage("previewOn") private var previewOn = true
-    @AppStorage("reframeOn") private var reframeOn = false
     @AppStorage("titleCardsOn") private var titleCardsOn = true
+    @AppStorage("widescreenOn") private var widescreenOn = true
     @State private var picking = false
     @State private var folderFor: QueueItem?
     @State private var choosingFolder = false
@@ -99,17 +99,29 @@ struct ContentView: View {
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showAbout = false } } }
             }
         }
-        .onAppear { queue.previewOn = previewOn; queue.reframeOn = reframeOn; queue.titleCardsOn = titleCardsOn }
+        .onAppear { queue.previewOn = previewOn; queue.titleCardsOn = titleCardsOn; queue.widescreenOn = widescreenOn }
         .onChange(of: titleCardsOn) { queue.titleCardsOn = titleCardsOn }
         .onChange(of: previewOn) { queue.previewOn = previewOn }
-        .onChange(of: reframeOn) { queue.reframeOn = reframeOn }
+        .onChange(of: widescreenOn) { queue.widescreenOn = widescreenOn }
     }
 
     private var toggles: some View {
         HStack(spacing: 32) {
             Toggle(isOn: $previewOn) { Label("Preview", systemImage: "play.rectangle") }
-            Toggle(isOn: $reframeOn) { Label("Reframe to 16:9", systemImage: "rectangle.ratio.16.to.9") }
-                .disabled(queue.isRunning)
+            // REM: His design 2026-10-29 — "a title anamorphic, and next line 4:3 ( 0) 16:9". Replaces Reframe.
+            VStack(spacing: 4) {
+                Label("Anamorphic", systemImage: "rectangle.expand.vertical").font(.appHeadline)
+                HStack(spacing: 10) {
+                    Text("4:3")
+                    Toggle("Output shape", isOn: $widescreenOn).labelsHidden()
+                    Text("16:9")
+                }
+                .font(.appDetail)
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(widescreenOn ? "16:9" : "4:3")
+            }
+            .disabled(queue.isRunning)
+            .help("Every color copy comes out this shape. A movie of the other shape is stretched or squeezed to fit, gently in the middle and more at the sides, and black bars are trimmed off first.")
             // REM: His idea 2026-10-29 — cards kept in their own color, redrawn sharp, story cards read aloud.
             Toggle(isOn: $titleCardsOn) { Label("Title Cards", systemImage: "text.bubble") }
                 .disabled(queue.isRunning)

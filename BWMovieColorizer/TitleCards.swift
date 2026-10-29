@@ -175,8 +175,19 @@ final class TitleCards {
         request.usesLanguageCorrection = true
         guard (try? VNImageRequestHandler(cvPixelBuffer: frame).perform([request])) != nil else { return [] }
         return (request.results ?? []).compactMap { observation in
-            observation.topCandidates(1).first.map { Line(text: $0.string, box: observation.boundingBox) }
+            observation.topCandidates(1).first.map { Line(text: clean($0.string), box: observation.boundingBox) }
         }
+    }
+
+    /// The reader sometimes takes these cards' curly quote marks for strings of foreign letters ("dinosaursiẠỊẠi",
+    /// "ẠiI want…") — measured on The Lost World, 2026-10-29. A run like that at either end of a line is a quote mark;
+    /// any such letter left inside is dropped.
+    static func clean(_ text: String) -> String {
+        let odd = "[^\\x00-\\x7F\\u2018-\\u201D\\u2014\\u2013]"
+        var t = text.replacingOccurrences(of: "(?<=[A-Za-z.,!?])[iIl|]*\(odd)\\S*$", with: "\"", options: .regularExpression)
+        t = t.replacingOccurrences(of: "^\\S*?\(odd)[iIl|]*(?=[A-Z])", with: "\"", options: .regularExpression)
+        t = t.replacingOccurrences(of: odd, with: "", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespaces)
     }
 
     private static func letters(_ lines: [Line]) -> Int { lines.reduce(0) { $0 + $1.text.filter(\.isLetter).count } }

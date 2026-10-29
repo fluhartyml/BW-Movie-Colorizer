@@ -123,8 +123,15 @@ struct ContentView: View {
             .disabled(queue.isRunning)
             .help("Every color copy comes out this shape. A movie of the other shape is stretched or squeezed to fit, gently in the middle and more at the sides, and black bars are trimmed off first.")
             // REM: His idea 2026-10-29 — cards kept in their own color, redrawn sharp, story cards read aloud.
-            // His label, 2026-10-29: "title cards, narration" — so it says it reads aloud too.
-            Toggle(isOn: $titleCardsOn) { Label("Title Cards, Narration", systemImage: "text.bubble") }
+            // His label, 2026-10-29: "title cards, narration" — "the comma was a new line": Narration under Title Cards.
+            Toggle(isOn: $titleCardsOn) {
+                Label {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Title Cards")
+                        Text("Narration").font(.appDetail)
+                    }
+                } icon: { Image(systemName: "text.bubble") }
+            }
                 .disabled(queue.isRunning)
                 .help("Keeps title cards in their own color, redraws their words sharp, and reads story and dialogue cards aloud in a British voice. Credits are not read.")
         }

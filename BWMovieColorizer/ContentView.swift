@@ -23,6 +23,7 @@ struct ContentView: View {
     @Environment(QueueStore.self) private var queue
     @AppStorage("previewOn") private var previewOn = true
     @AppStorage("reframeOn") private var reframeOn = false
+    @AppStorage("titleCardsOn") private var titleCardsOn = true
     @State private var picking = false
     @State private var folderFor: QueueItem?
     @State private var choosingFolder = false
@@ -98,7 +99,8 @@ struct ContentView: View {
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showAbout = false } } }
             }
         }
-        .onAppear { queue.previewOn = previewOn; queue.reframeOn = reframeOn }
+        .onAppear { queue.previewOn = previewOn; queue.reframeOn = reframeOn; queue.titleCardsOn = titleCardsOn }
+        .onChange(of: titleCardsOn) { queue.titleCardsOn = titleCardsOn }
         .onChange(of: previewOn) { queue.previewOn = previewOn }
         .onChange(of: reframeOn) { queue.reframeOn = reframeOn }
     }
@@ -108,6 +110,10 @@ struct ContentView: View {
             Toggle(isOn: $previewOn) { Label("Preview", systemImage: "play.rectangle") }
             Toggle(isOn: $reframeOn) { Label("Reframe to 16:9", systemImage: "rectangle.ratio.16.to.9") }
                 .disabled(queue.isRunning)
+            // REM: His idea 2026-10-29 — cards kept in their own color, redrawn sharp, story cards read aloud.
+            Toggle(isOn: $titleCardsOn) { Label("Title Cards", systemImage: "text.bubble") }
+                .disabled(queue.isRunning)
+                .help("Keeps title cards in their own color, redraws their words sharp, and reads story and dialogue cards aloud in a British voice. Credits are not read.")
         }
         // Switches on every device — the Mac would otherwise draw checkboxes. His "yes make them switches", 2026-10-28.
         .toggleStyle(.switch)

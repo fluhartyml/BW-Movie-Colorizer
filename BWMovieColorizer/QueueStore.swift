@@ -50,6 +50,10 @@ struct QueueItem: Codable, Identifiable, Equatable {
     var reframe: Bool?
     /// The color sliders chosen for this video (ColorAdjustView); nil is Normal. Fixed once it starts, like Reframe.
     var colors: ColorAdjustments?
+    /// Title cards on or off as it was when this video started — fixed for the rest of it, like Reframe.
+    var titleCards: Bool?
+    /// The cards to read aloud, found so far (TitleCards) — kept so a resumed movie still reads the early ones.
+    var spoken: [SpokenCard]?
 
     var colorizedName: String {
         let url = URL(fileURLWithPath: name)
@@ -76,6 +80,7 @@ final class QueueStore {
     /// Preview on/off as the running job reads it — from its own thread, so it can't touch the store itself.
     @ObservationIgnored private let previewFlag = LockedFlag(true)
     var reframeOn = false
+    var titleCardsOn = true
 
     @ObservationIgnored private var job: MovieJob?
     @ObservationIgnored private var colorizer: Colorizer?
@@ -257,6 +262,7 @@ final class QueueStore {
         totalFrames = 0
         paceSamples = []
         if items[i].reframe == nil { items[i].reframe = reframeOn }
+        if items[i].titleCards == nil { items[i].titleCards = titleCardsOn }
         save()
 
         guard let source = Bookmarks.resolve(items[i].fileBookmark) else {
@@ -281,7 +287,8 @@ final class QueueStore {
 
         let item = items[i]
         let job = MovieJob(source: source, workFolder: Self.workFolder, reframe: item.reframe ?? reframeOn,
-                           adjustments: item.colors ?? .normal, pieces: item.pieces ?? [], cropTop: item.cropTop)
+                           adjustments: item.colors ?? .normal, titleCards: item.titleCards ?? titleCardsOn,
+                           spoken: item.spoken ?? [], pieces: item.pieces ?? [], cropTop: item.cropTop)
         // Read on the job's thread, so through the lock — not the main-actor store (that crashed, 2026-10-28).
         let flag = previewFlag
         job.wantsPreview = { flag.value }
@@ -302,12 +309,13 @@ final class QueueStore {
         }
         // Each finished piece is written down at once — that is what survives a Stop, a crash or a closed app.
         // Synchronous, so the store's list and the job's list never disagree (the job's thread waits a moment for main).
-        job.onPiece = { [weak self] piece, top in
+        job.onPiece = { [weak self] piece, top, spoken in
             DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
                     guard let self, let i = self.index(id) else { return }
                     self.items[i].pieces = (self.items[i].pieces ?? []) + [piece]
                     self.items[i].cropTop = top
+                    self.items[i].spoken = spoken.isEmpty ? nil : spoken
                     self.save()
                 }
             }
@@ -341,7 +349,10 @@ final class QueueStore {
         let pieces = job.pieces
         let notes: [String]
         do {
-            notes = try await MovieJob.assemble(source: source, pieces: pieces, workFolder: Self.workFolder, into: local)
+            var made = try await MovieJob.assemble(source: source, pieces: pieces, workFolder: Self.workFolder, into: local)
+            // The story and dialogue cards, read aloud over the film's own sound.
+            if let note = await Narration.mix(job.spoken, into: local, workFolder: Self.workFolder) { made.append(note) }
+            notes = made
         } catch {
             // The pieces are kept, so nothing is lost; Start tries the join again.
             if let i = index(id) { items[i].status = .stopped; items[i].message = "Joining the pieces failed (\(error.localizedDescription)). Start tries again." }

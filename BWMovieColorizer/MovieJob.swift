@@ -66,6 +66,10 @@ final class MovieJob {
     let reframe: Bool
     /// The user's sliders for this movie — fixed for the whole movie, like Reframe.
     let adjustments: ColorAdjustments
+    /// Title cards kept uncolored, redrawn sharp, and story cards read aloud (TitleCards). His idea, 2026-10-29.
+    let titleCards: Bool
+    /// Cards to read aloud, found so far — carried across pieces and a resume.
+    private(set) var spoken: [SpokenCard]
     /// Pieces already made by an earlier run — the job carries on after the last one.
     private(set) var pieces: [Piece]
     /// Where the reframe crop was at the end of the last piece, so a new piece doesn't jump.
@@ -75,12 +79,14 @@ final class MovieJob {
     var wantsPreview: () -> Bool = { false }
     var onProgress: (JobProgress) -> Void = { _ in }
     /// Called after each piece is finished, so it can be saved for a resume.
-    var onPiece: (Piece, Int?) -> Void = { _, _ in }
+    var onPiece: (Piece, Int?, [SpokenCard]) -> Void = { _, _, _ in }
     private var cancelled = false
     private let lock = NSLock()
 
-    init(source: URL, workFolder: URL, reframe: Bool, adjustments: ColorAdjustments = .normal, pieces: [Piece] = [],
-         cropTop: Int? = nil) {
+    init(source: URL, workFolder: URL, reframe: Bool, adjustments: ColorAdjustments = .normal, titleCards: Bool = false,
+         spoken: [SpokenCard] = [], pieces: [Piece] = [], cropTop: Int? = nil) {
+        self.titleCards = titleCards
+        self.spoken = spoken
         self.source = source
         self.workFolder = workFolder
         self.reframe = reframe
@@ -160,7 +166,7 @@ final class MovieJob {
             cropTop = reframer?.currentTop
             if let made {
                 pieces.append(made)
-                onPiece(made, cropTop)
+                onPiece(made, cropTop, spoken)
             }
             if made == nil || made!.start + made!.length < end - 0.5 / info.fps {
                 // Closed early — stopped part way through.
@@ -218,6 +224,8 @@ final class MovieJob {
         writer.startSession(atSourceTime: .zero)
 
         let context = CIContext()
+        let cards = titleCards ? TitleCards(fps: info.fps, spoken: spoken) : nil
+        defer { if let cards { cards.finish(); spoken = cards.spoken } }
         let totalFrames = max(1, Int((info.duration * info.fps).rounded()))
         // Every frame read, in order; frames are written once the 3 after them are in.
         var window: [Pending] = []
@@ -239,7 +247,16 @@ final class MovieJob {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
                 guard let out else { throw JobError.writeFailed("no picture buffer") }
                 let top = reframer?.cropTop(for: item.frame) ?? 0
-                Colorizer.paint(item.frame, with: map, cropTop: top, into: out, adjust: adjustments)
+                if case .card(let card) = cards?.look(item.frame, at: item.time.seconds) ?? .scene {
+                    // A title card: its own color, never the model's — the rows the crop keeps, top row first.
+                    let h = card.extent.height, outH = CGFloat(CVPixelBufferGetHeight(out))
+                    let shown = card.cropped(to: CGRect(x: 0, y: h - CGFloat(top) - outH, width: card.extent.width, height: outH))
+                        .transformed(by: CGAffineTransform(translationX: 0, y: -(h - CGFloat(top) - outH)))
+                    context.render(shown, to: out, bounds: CGRect(x: 0, y: 0, width: card.extent.width, height: outH),
+                                   colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+                } else {
+                    Colorizer.paint(item.frame, with: map, cropTop: top, into: out, adjust: adjustments)
+                }
                 while !videoIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
                 let base = firstWritten ?? item.time
                 guard adaptor.append(out, withPresentationTime: item.time - base) else {

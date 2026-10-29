@@ -15,6 +15,7 @@
 // REM  --piece        piece length in seconds of film (default 60), to test joins on a short clip.
 // REM  --stop-at 0.5  stops half way, then starts a NEW job from the pieces kept — the resume path, end to end.
 // REM  --strength N --contrast N --brightness N   the color sliders, each −1…1 (0 = Normal).
+// REM  --title-cards   title cards kept in their own color, redrawn sharp, story cards read aloud (TitleCards, Narration).
 // REM  --samples FOLDER   writes the three sample frames ColorAdjustView shows, as PNGs, painted with those sliders.
 //
 
@@ -29,14 +30,15 @@ enum CLIRunner {
         func value(_ name: String) -> Double? { args.firstIndex(of: name).flatMap { args.count > $0 + 1 ? Double(args[$0 + 1]) : nil } }
         let source = URL(fileURLWithPath: args[flag + 1]), destination = URL(fileURLWithPath: args[flag + 2])
         let work = destination.deletingLastPathComponent()
-        let reframe = args.contains("--reframe"), preview = args.contains("--preview")
+        let reframe = args.contains("--reframe"), preview = args.contains("--preview"), cards = args.contains("--title-cards")
         let stopAt = value("--stop-at")
         let started = Date()
         let adjust = ColorAdjustments(strength: value("--strength") ?? 0, contrast: value("--contrast") ?? 0,
                                       brightness: value("--brightness") ?? 0)
 
-        func makeJob(_ pieces: [Piece], _ top: Int?) -> MovieJob {
-            let job = MovieJob(source: source, workFolder: work, reframe: reframe, adjustments: adjust, pieces: pieces, cropTop: top)
+        func makeJob(_ pieces: [Piece], _ top: Int?, _ spoken: [SpokenCard] = []) -> MovieJob {
+            let job = MovieJob(source: source, workFolder: work, reframe: reframe, adjustments: adjust, titleCards: cards,
+                               spoken: spoken, pieces: pieces, cropTop: top)
             if let piece = value("--piece") { job.pieceLength = piece }
             job.wantsPreview = { preview }
             return job
@@ -70,19 +72,22 @@ enum CLIRunner {
                     try await job.makePieces(colorizer: colorizer)
                 } catch JobError.stopped {
                     print("STOPPED with \(job.pieces.count) pieces, ending at \(String(format: "%.2f", job.pieces.last.map { $0.start + $0.length } ?? 0)) s")
-                    job = makeJob(job.pieces, job.cropTop)
+                    job = makeJob(job.pieces, job.cropTop, job.spoken)
                     job.onProgress = { p in if p.colorized != nil { previews += 1 } }
                     try await job.makePieces(colorizer: colorizer)
                     print("RESUMED to \(job.pieces.count) pieces")
                 }
-                let notes = try await MovieJob.assemble(source: source, pieces: job.pieces, workFolder: work, into: destination)
+                var notes = try await MovieJob.assemble(source: source, pieces: job.pieces, workFolder: work, into: destination)
+                for card in job.spoken { print(String(format: "CARD %.1f–%.1f s: %@", card.start, card.end, card.text)) }
+                if let note = await Narration.mix(job.spoken, into: destination, workFolder: work) { notes.append(note) }
                 for piece in job.pieces { try? FileManager.default.removeItem(at: work.appendingPathComponent(piece.file)) }
                 for note in notes { print("NOTE: \(note)") }
                 if preview { print("PREVIEW pictures made: \(previews)") }
             } catch { failure = error }
             done.signal()
         }
-        done.wait()
+        // The main thread keeps turning: the speech engine (Narration) hands its sound over on it.
+        while done.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
         if let failure {
             print("FAILED: \(failure.localizedDescription)")
             exit(1)

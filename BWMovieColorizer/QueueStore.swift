@@ -24,6 +24,8 @@ import Observation
 import UniformTypeIdentifiers
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 struct QueueItem: Codable, Identifiable, Equatable {
@@ -201,7 +203,7 @@ final class QueueStore {
         items[i].folderBookmark = mark
         items[i].status = .saving
         save()
-        Task { await moveIntoPlace(items[i].id) }
+        Task { await moveIntoPlace(items[i].id, reveal: true) }
     }
 
     // MARK: Running
@@ -355,7 +357,8 @@ final class QueueStore {
 
     // MARK: Moving the finished file next to the original
 
-    private func moveIntoPlace(_ id: UUID) async {
+    /// `reveal`: he just picked the folder by hand, so open it with the color copy selected.
+    private func moveIntoPlace(_ id: UUID, reveal: Bool = false) async {
         guard let i = index(id), let localName = items[i].localFile else { return }
         let local = Self.workFolder.appendingPathComponent(localName)
         let item = items[i]
@@ -398,6 +401,12 @@ final class QueueStore {
             items[j].localFile = nil
             items[j].savedName = item.colorizedName
             items[j].savedBookmark = Bookmarks.make(destination)
+            // REM: His build-9 shakedown — the done row kept "Choose this video's folder…", and after
+            // Choose Folder "it just should open the folder with the colorized video".
+            items[j].message = nil
+            #if os(macOS)
+            if reveal { NSWorkspace.shared.activateFileViewerSelecting([destination]) }
+            #endif
         case .failure(let error as CopyError) where error == .exists:
             items[j].status = .failed
             items[j].message = "A file named \(item.colorizedName) is already in that folder, so the new copy was kept in the app instead of replacing it."

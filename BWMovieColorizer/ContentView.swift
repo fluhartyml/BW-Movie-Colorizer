@@ -263,6 +263,8 @@ private struct QueueList: View {
     }
 
     private func describe(_ item: QueueItem) -> String {
+        // REM: A done row never shows an old message (build 9 kept "Choose this video's folder…").
+        if item.status == .done { return item.folderBookmark == nil ? "Saved next to the original" : "Saved in the folder you chose" }
         if let message = item.message { return message }
         switch item.status {
         case .waiting: return "Waiting"

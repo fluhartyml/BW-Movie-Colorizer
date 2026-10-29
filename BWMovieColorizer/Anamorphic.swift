@@ -43,12 +43,18 @@ struct Anamorphic {
         var active = whole
         // REM  HIS CHOICE, 2026-10-29 ("half zoom and half squeeze"): a picture WIDER than the output (2.39 inside a 16:9
         // REM  letterbox, set to 16:9) is not only squeezed — people would look thinner and taller. Half of the change is
-        // REM  a zoom (the far sides trimmed), half a squeeze: keep √r of the width, then squeeze by √r.
+        // REM  a zoom (the far sides trimmed), half a squeeze: keep √r of the width, then squeeze by √r. A NARROWER picture
+        // REM  (4:3 set to 16:9) is the mirror: keep 1/√r of the height, then stretch by √r.
         let ratio = target / (Double(active.width) * pixelAspect / Double(active.height))
         if ratio < 1 {
             let keep = ratio.squareRoot()
             let kept = (Double(active.width) * keep).rounded()
             active = CGRect(x: (active.minX + (active.width - kept) / 2).rounded(), y: active.minY, width: kept, height: active.height)
+        } else if ratio > 1 {
+            // REM  "thats how i was thinking 4:3 should also be transformed to 16:9" — the same half and half the other
+            // REM  way: a little off the top and bottom (the zoom), the rest a gentle stretch.
+            let kept = (Double(active.height) / ratio.squareRoot()).rounded()
+            active = CGRect(x: active.minX, y: (active.minY + (active.height - kept) / 2).rounded(), width: active.width, height: kept)
         }
         let aw = Int(active.width), ah = Int(active.height) & ~1
         top = Int(active.minY)

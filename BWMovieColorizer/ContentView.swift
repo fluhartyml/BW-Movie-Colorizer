@@ -214,6 +214,12 @@ private struct QueueList: View {
     @Binding var folderFor: QueueItem?
     @Binding var adjusting: UUID?
 
+    #if os(macOS)
+    private static let fileApp = "Finder"
+    #else
+    private static let fileApp = "the Files app"
+    #endif
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -224,7 +230,8 @@ private struct QueueList: View {
                 }
             }
             if queue.items.isEmpty {
-                Text("Add black-and-white movies from the Files app — a folder on a network drive or a USB drive works. Each color copy is saved next to its original with “(Colorized)” added to the name.")
+                // REM: The Mac's file app is Finder; Files is iPhone/iPad (his build-10 support-figure shakedown).
+                Text("Add black-and-white movies from \(Self.fileApp) — a folder on a network drive or a USB drive works. Each color copy is saved next to its original with “(Colorized)” added to the name.")
                     .foregroundStyle(.secondary)
             }
             ForEach(queue.items) { item in row(item) }

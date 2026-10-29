@@ -26,6 +26,8 @@ struct ContentView: View {
     @State private var picking = false
     @State private var folderFor: QueueItem?
     @State private var choosingFolder = false
+    /// Movies just picked, waiting for the folder their color copies go to.
+    @State private var pendingMovies: [URL] = []
     @State private var showAbout = false
     /// The movie whose color sliders are open.
     @State private var adjusting: UUID?
@@ -59,19 +61,32 @@ struct ContentView: View {
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.movie, .folder], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                // One movie added → its color sliders open; a folder of many doesn't open one sheet after another.
-                let added = queue.add(urls)
-                if added.count == 1 { adjusting = added[0] }
+            // REM: His design 2026-10-29 — "lets do the quicktime workflow", "it needs to be a batch": after the movies
+            // are picked, ONE folder window asks where the color copies go; no file name is typed.
+            if case .success(let urls) = result, !urls.isEmpty {
+                pendingMovies = urls
+                // The first panel has to finish closing before the second can open.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { choosingFolder = true }
             }
         }
         // REM: The panel's own "closed" signal arrives BEFORE its result, so folderFor must not be the
         // isPresented flag — clearing it on close threw his pick away (build 8: "i click it and it closes
         // and nothing happens"). The flag is its own state; folderFor is cleared only after the result.
         .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
-            if case .success(let url) = result, let item = folderFor { queue.grantFolder(url, for: item) }
+            if case .success(let url) = result {
+                if !pendingMovies.isEmpty {
+                    // One movie added → its color sliders open; a folder of many doesn't open one sheet after another.
+                    let added = queue.add(pendingMovies, saveTo: url)
+                    if added.count == 1 { adjusting = added[0] }
+                } else if let item = folderFor {
+                    queue.grantFolder(url, for: item)
+                }
+            }
+            pendingMovies = []
             folderFor = nil
         }
+        .fileDialogMessage(pendingMovies.isEmpty ? "" : "Where should the color copies go?")
+        .fileDialogConfirmationLabel(pendingMovies.isEmpty ? "Open" : "Save Here")
         .sheet(isPresented: Binding(get: { adjusting != nil }, set: { if !$0 { adjusting = nil } })) {
             if let adjusting {
                 NavigationStack { ColorAdjustView(itemID: adjusting) }
@@ -231,7 +246,7 @@ private struct QueueList: View {
             }
             if queue.items.isEmpty {
                 // REM: The Mac's file app is Finder; Files is iPhone/iPad (his build-10 support-figure shakedown).
-                Text("Add black-and-white movies from \(Self.fileApp) — a folder on a network drive or a USB drive works. Each color copy is saved next to its original with “(Colorized)” added to the name.")
+                Text("Add black-and-white movies from \(Self.fileApp) — one movie, several, or a folder; a network or USB drive works. Then choose the folder the color copies go to; each is saved with “(Colorized)” added to its name.")
                     .foregroundStyle(.secondary)
             }
             ForEach(queue.items) { item in row(item) }
@@ -276,7 +291,7 @@ private struct QueueList: View {
         switch item.status {
         case .waiting: return "Waiting"
         case .working: return "Colorizing"
-        case .saving: return "Saving next to the original"
+        case .saving: return "Saving to the folder you chose"
         case .needsFolder, .waitingForFolder: return "Waiting to be saved"
         case .done: return "Saved next to the original"
         case .failed: return "Couldn't be colorized"

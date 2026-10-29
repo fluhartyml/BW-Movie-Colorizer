@@ -1,14 +1,14 @@
 # B&W Movie Colorizer
 
-Colorizes black-and-white movies on your Mac, iPhone or iPad, and saves a color copy next to each original with
-“(Colorized)” added to the name. Queue a folder of movies and let it run overnight.
+Colorizes black-and-white movies on your Mac, iPhone or iPad, and saves a color copy of each in the folder you
+choose, with “(Colorized)” added to the name. Queue a folder of movies and let it run overnight.
 
 - **On the device.** The open-source DDColor model, converted to Core ML, runs on the Apple GPU. Nothing is uploaded.
 - **Only the color is new.** Each frame keeps the original's full-resolution brightness and detail; the model adds the
-  color, which is steadied across neighbouring frames so it doesn't flicker.
+  color, which is steadied across neighboring frames so it doesn't flicker.
 - **Sound and subtitles come along** untouched.
 - **Files from anywhere the Files app reaches** — a network drive or a USB drive. The copy is made on the device and
-  moved next to the original when it's finished; if the drive isn't there, it waits and tries again.
+  moved to the folder you chose when it's finished; Finder opens on the copies when the batch is done; if the drive isn't there, it waits and tries again.
 - **Preview** shows the movie as it's colorized — beside the black-and-white original on a wide screen.
 - **Reframe to 16:9** crops a 4:3 picture to widescreen and slides the frame to follow faces.
 - A notification when the queue is done.

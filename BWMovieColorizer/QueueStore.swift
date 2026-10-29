@@ -119,27 +119,32 @@ final class QueueStore {
 
     // MARK: Adding
 
-    /// Adds the picked videos, or every video in a picked folder. Returns the ones newly in the queue.
+    /// Adds the picked videos, or every video in a picked folder, to be saved in `destination`. Returns the ones newly in the queue.
     @discardableResult
-    func add(_ urls: [URL]) -> [UUID] {
+    func add(_ urls: [URL], saveTo destination: URL) -> [UUID] {
         let before = Set(items.map(\.id))
+        let destScoped = destination.startAccessingSecurityScopedResource()
+        defer { if destScoped { destination.stopAccessingSecurityScopedResource() } }
+        let destMark = Bookmarks.make(destination)
+        // Copies already in the destination — a movie whose color copy is there is skipped, never overwritten.
+        let alreadyThere = Set(((try? FileManager.default.contentsOfDirectory(atPath: destination.path)) ?? []))
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                guard let folderMark = Bookmarks.make(url) else { continue }
                 let contents = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.contentTypeKey],
                                                                              options: [.skipsHiddenFiles])) ?? []
-                let names = Set(contents.map(\.lastPathComponent))
                 for file in contents.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
                 where Self.isVideo(file) && !file.lastPathComponent.contains("(Colorized)") {
-                    var item = QueueItem(id: UUID(), name: file.lastPathComponent, fileBookmark: Bookmarks.make(file) ?? Data(), folderBookmark: folderMark)
-                    if names.contains(item.colorizedName) { continue }   // already colorized
+                    var item = QueueItem(id: UUID(), name: file.lastPathComponent, fileBookmark: Bookmarks.make(file) ?? Data(), folderBookmark: destMark)
+                    if alreadyThere.contains(item.colorizedName) { continue }   // already colorized
                     if item.fileBookmark.isEmpty { item.status = .failed; item.message = "This file couldn't be opened." }
                     append(item)
                 }
             } else if let mark = Bookmarks.make(url) {
-                append(QueueItem(id: UUID(), name: url.lastPathComponent, fileBookmark: mark))
+                let item = QueueItem(id: UUID(), name: url.lastPathComponent, fileBookmark: mark, folderBookmark: destMark)
+                if alreadyThere.contains(item.colorizedName) { continue }
+                append(item)
             }
         }
         save()
@@ -224,9 +229,13 @@ final class QueueStore {
 
     private func runQueue() async {
         var finished = 0
+        var saved: [UUID] = []
         while isRunning, let next = items.first(where: { $0.status == .waiting }) {
             if await colorize(next.id) { finished += 1 }
+            if item(next.id)?.status == .done { saved.append(next.id) }
         }
+        // REM: His "it opens when the batch is finished" — one Finder window, every color copy selected.
+        if isRunning { reveal(saved) }
         let wasRunning = isRunning
         isRunning = false
         keepAwake(false)
@@ -355,7 +364,7 @@ final class QueueStore {
         return false
     }
 
-    // MARK: Moving the finished file next to the original
+    // MARK: Moving the finished file to the folder he chose
 
     /// `reveal`: he just picked the folder by hand, so open it with the color copy selected.
     private func moveIntoPlace(_ id: UUID, reveal: Bool = false) async {
@@ -404,21 +413,30 @@ final class QueueStore {
             // REM: His build-9 shakedown — the done row kept "Choose this video's folder…", and after
             // Choose Folder "it just should open the folder with the colorized video".
             items[j].message = nil
-            #if os(macOS)
-            if reveal { NSWorkspace.shared.activateFileViewerSelecting([destination]) }
-            #endif
+            if reveal { self.reveal([id]) }
         case .failure(let error as CopyError) where error == .exists:
             items[j].status = .failed
             items[j].message = "A file named \(item.colorizedName) is already in that folder, so the new copy was kept in the app instead of replacing it."
         case .failure(let error as NSError) where error.domain == NSCocoaErrorDomain
                 && [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(error.code):
             items[j].status = .needsFolder
-            items[j].message = "Choose this video's folder so the color copy can be saved next to it."
+            items[j].message = "The app isn't allowed to save in that folder. Choose a folder for the color copy."
         case .failure:
             items[j].status = .waitingForFolder
             items[j].message = "Its folder can't be reached right now. Trying again every minute."
         }
         save()
+    }
+
+    /// Opens Finder with these finished copies selected (Mac only).
+    private func reveal(_ ids: [UUID]) {
+        #if os(macOS)
+        let urls = ids.compactMap { item($0)?.savedBookmark }.compactMap { Bookmarks.resolve($0) }
+        guard !urls.isEmpty else { return }
+        let scoped = urls.map { $0.startAccessingSecurityScopedResource() }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        for (url, on) in zip(urls, scoped) where on { url.stopAccessingSecurityScopedResource() }
+        #endif
     }
 
     private enum CopyError: Error { case exists }

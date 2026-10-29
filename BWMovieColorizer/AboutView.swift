@@ -31,7 +31,7 @@ struct AboutView: View {
                     Text("B&W Movie Colorizer").font(.appTitle)
                 }
                 Text(BuildStamp.summary).textSelection(.enabled)
-                Text("Colorizes your black-and-white movies on this device and saves a color copy next to each original. Nothing leaves your device.")
+                Text("Colorizes your black-and-white movies on this device and saves a color copy of each in the folder you choose. Nothing leaves your device.")
                     .foregroundStyle(.secondary)
 
                 section("Contact & Feedback")

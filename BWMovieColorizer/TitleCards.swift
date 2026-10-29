@@ -54,6 +54,8 @@ final class TitleCards {
         let rect: CGRect
         let size: CGFloat
         let color: CGColor
+        /// Heavy lettering on the original is set in Futura Bold, lighter in Futura Medium.
+        let heavy: Bool
     }
 
     private struct Segment {
@@ -143,7 +145,11 @@ final class TitleCards {
         // "Gladys" came through only enlarged), and the first kept frame is skipped when there are others — a card
         // fading in gave "THEOST VORLD".
         let usable = candidate.frames.count > 1 ? Array(candidate.frames.dropFirst()) : candidate.frames
-        let readings = usable.map { Self.read($0, enlarged: true) }
+        // REM  His idea, 2026-10-29 — the HDR "sandwich" for the cards: each frame is read three ways, a stop darker (bright
+        // REM  letters don't bloom together), as it is, and a stop brighter (faint letters in a dark corner come up), and
+        // REM  all of those readings vote.
+        let exposures: [Double] = [-1, 0, 1]
+        let readings = usable.flatMap { f in exposures.map { Self.read(f, enlarged: true, exposure: $0) } }
         guard let best = readings.indices.max(by: { Self.letters(readings[$0]) < Self.letters(readings[$1]) }),
               Self.isCard(readings[best]) else { return }
         let lines = readings[best].map { line -> Line in
@@ -159,7 +165,7 @@ final class TitleCards {
             let text = votes[line.text] == top ? line.text : votes.first { $0.value == top }?.key ?? line.text
             return Line(text: text, box: line.box)
         }
-        let frame = usable[best]
+        let frame = usable[best / exposures.count]
         let words = lines.map(\.text).joined(separator: " ")
         let (image, drawn) = Self.redraw(frame, lines) ?? (CIImage(cvPixelBuffer: frame), [])
         // Ends half way to the next look, which wasn't this card.
@@ -185,11 +191,12 @@ final class TitleCards {
         let box: CGRect
     }
 
-    private static func read(_ frame: CVPixelBuffer, enlarged: Bool = false) -> [Line] {
+    private static func read(_ frame: CVPixelBuffer, enlarged: Bool = false, exposure: Double = 0) -> [Line] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         var image = CIImage(cvPixelBuffer: frame)
+        if exposure != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: exposure]) }
         if enlarged { image = image.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 3.0, kCIInputAspectRatioKey: 1.0]) }
         guard (try? VNImageRequestHandler(ciImage: image).perform([request])) != nil else { return [] }
         return (request.results ?? []).compactMap { observation in
@@ -306,7 +313,7 @@ final class TitleCards {
         for y in 0..<h { memcpy(&pixels[y * w * 4], source + y * row, w * 4) }
         func level(_ i: Int) -> Float { Float(pixels[i]) * 0.0722 + Float(pixels[i + 1]) * 0.7152 + Float(pixels[i + 2]) * 0.2126 }
 
-        struct Plan { let text: String; let rect: CGRect; let color: CGColor }
+        struct Plan { let text: String; let rect: CGRect; var color: CGColor?; let heavy: Bool }
         var plans: [Plan] = []
         for line in lines where line.text.contains(where: \.isLetter) {
             // Vision's box, in pixels, top-left origin, a little larger so the letters' edges are inside it.
@@ -333,14 +340,30 @@ final class TitleCards {
             let core = mean(levels.suffix(max(1, n / 25)))
             // The letters' bodies hold their color; the very cores are near white. Body color, core brightness.
             let body = mean(levels[(n * 80 / 100)..<max(n * 80 / 100 + 1, n * 96 / 100)])
-            guard core.level - back.level > 30 else { continue }
-            let lift = min(2, core.level / max(body.level, 1))
-            let ink = (b: min(255, body.b * lift), g: min(255, body.g * lift), r: min(255, body.r * lift))
-
-            plans.append(Plan(text: line.text, rect: rect.insetBy(dx: pad, dy: pad),
-                              color: CGColor(srgbRed: CGFloat(ink.r / 255), green: CGFloat(ink.g / 255), blue: CGFloat(ink.b / 255), alpha: 1)))
+            // REM  His catch, build 24: "the font weights arnt similar to the originals" — and the ink was dimmer. The
+            // REM  share of the box the letters cover tells heavy lettering from light; the ink is the letters' own
+            // REM  color brought up to the brightness of their cores.
+            let mid = back.level + (core.level - back.level) * 0.5
+            let share = Float(levels.filter { $0.0 > mid }.count) / Float(max(1, n))
+            let heavy = share > 0.24
+            if ProcessInfo.processInfo.environment["COLORIZER_DEBUG"] != nil {
+                print(String(format: "LINE share %.3f contrast %.0f %@ %@", share, core.level - back.level, heavy ? "BOLD" : "medium", line.text))
+            }
+            // A faint line (the dark corner of a card — build 24 lost "Jacko … By himself") is still drawn, in the
+            // card's usual ink, worked out below from the other lines.
+            var color: CGColor?
+            if core.level - back.level > 30 {
+                let lift = min(2.5, core.level / max(body.level, 1))
+                let ink = (b: min(255, body.b * lift * 0.6 + core.b * 0.4), g: min(255, body.g * lift * 0.6 + core.g * 0.4),
+                           r: min(255, body.r * lift * 0.6 + core.r * 0.4))
+                color = CGColor(srgbRed: CGFloat(ink.r / 255), green: CGFloat(ink.g / 255), blue: CGFloat(ink.b / 255), alpha: 1)
+            }
+            plans.append(Plan(text: line.text, rect: rect.insetBy(dx: pad, dy: pad), color: color, heavy: heavy))
         }
-        guard !plans.isEmpty else { return nil }
+        // The card's usual ink — the middle one of the lines that could be measured.
+        let measured = plans.compactMap(\.color).sorted { ($0.components?.reduce(0, +) ?? 0) < ($1.components?.reduce(0, +) ?? 0) }
+        guard let usual = measured.isEmpty ? nil : measured[measured.count / 2] else { return nil }
+        for i in plans.indices where plans[i].color == nil { plans[i].color = usual }
 
         // REM  His word, build 23: "the background can be blank because its a weird background image" — and his first
         // REM  ask was "a black background and the same text color". The card becomes plain black; its words are drawn
@@ -349,7 +372,9 @@ final class TitleCards {
         let texts = plans.map { quotes($0.text) }
         let fits = zip(plans, texts).map { fit($1, in: $0.rect) }
         let size = fits.sorted()[fits.count / 2]
-        let drawn = zip(zip(plans, texts), fits).map { CardLine(text: $0.1, rect: $0.0.rect, size: min(size, $1), color: $0.0.color) }
+        let drawn = zip(zip(plans, texts), fits).map {
+            CardLine(text: $0.1, rect: $0.0.rect, size: min(size, $1), color: $0.0.color ?? usual, heavy: $0.0.heavy)
+        }
         let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
         return (black, drawn)
     }
@@ -384,12 +409,13 @@ final class TitleCards {
         for (k, (line, center)) in zip(lines, centers).enumerated() {
             var y = Double(h) / 2 + (center.y - middle) * squeeze
             if squeeze == 1 { y = min(max(center.y, margin + line.size * 0.7), Double(h) - margin - line.size * 0.7) }
-            let font = CTFontCreateWithName(fontName, line.size * squeeze, nil)
+            let face = line.heavy ? boldName : fontName
+            let font = CTFontCreateWithName(face, line.size * squeeze, nil)
             var drawn = Self.line(line.text, font: font, color: line.color)
             var width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
             // Never wider than the frame.
             if width > Double(w) * 0.94 {
-                let smaller = CTFontCreateWithName(fontName, line.size * squeeze * Double(w) * 0.94 / width, nil)
+                let smaller = CTFontCreateWithName(face, line.size * squeeze * Double(w) * 0.94 / width, nil)
                 drawn = Self.line(line.text, font: smaller, color: line.color)
                 width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
             }
@@ -416,6 +442,7 @@ final class TitleCards {
     }
 
     private static let fontName = "Futura-Medium" as CFString
+    private static let boldName = "Futura-Bold" as CFString
 
     /// The largest size at which `text` fits `box` (pixels): as wide as the original line, and short enough that lines
     /// never run into each other.

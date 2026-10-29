@@ -276,7 +276,9 @@ final class MovieJob {
                 guard let out else { throw JobError.writeFailed("no picture buffer") }
                 let top = reframer?.cropTop(for: item.frame) ?? 0
                 let target = full ?? out
-                if case .card(let card) = cards?.look(at: item.time.seconds) ?? .scene {
+                var words: [TitleCards.CardLine] = []
+                if case .card(let card, let lines) = cards?.look(at: item.time.seconds) ?? .scene {
+                    words = lines
                     // A title card: its own color, never the model's — the rows the crop keeps, top row first.
                     let h = card.extent.height, outH = CGFloat(CVPixelBufferGetHeight(target))
                     let shown = card.cropped(to: CGRect(x: 0, y: h - CGFloat(top) - outH, width: card.extent.width, height: outH))
@@ -287,6 +289,10 @@ final class MovieJob {
                     Colorizer.paint(item.frame, with: map, cropTop: top, into: target, adjust: adjustments)
                 }
                 if let shape, let full { shape.apply(full, into: out) }
+                // A card's words go on last, onto the finished frame, so the zoom and stretch never touch them.
+                if !words.isEmpty {
+                    TitleCards.drawLines(words, into: out) { p in shape?.place(p) ?? CGPoint(x: p.x, y: p.y - Double(top)) }
+                }
                 while !videoIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
                 let base = firstWritten ?? item.time
                 guard adaptor.append(out, withPresentationTime: item.time - base) else {

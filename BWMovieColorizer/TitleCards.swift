@@ -42,13 +42,25 @@ final class TitleCards {
         /// Not a card — colorize as usual.
         case scene
         /// A card shown as the new picture.
-        case card(CIImage)
+        /// The card's own picture with its old letters filled in, and the words to draw on top — drawn LAST, on the
+        /// finished frame, after any Anamorphic zoom and stretch (his design, 2026-10-29: the rebuilt words "shouldnt
+        /// effect the zoom and stretch"). An unreadable card is its original picture and no words.
+        case card(CIImage, [CardLine])
+    }
+
+    /// One line of a card's words: where it was on the original frame (pixels, top-left origin), its size and ink.
+    struct CardLine {
+        let text: String
+        let rect: CGRect
+        let size: CGFloat
+        let color: CGColor
     }
 
     private struct Segment {
         var start: Double
         var end: Double
         let image: CIImage
+        let lines: [CardLine]
         let words: String
         let speech: String?
     }
@@ -65,7 +77,7 @@ final class TitleCards {
         var lo = 0, hi = segments.count - 1
         while lo <= hi {
             let mid = (lo + hi) / 2
-            if seconds < segments[mid].start { hi = mid - 1 } else if seconds > segments[mid].end { lo = mid + 1 } else { return .card(segments[mid].image) }
+            if seconds < segments[mid].start { hi = mid - 1 } else if seconds > segments[mid].end { lo = mid + 1 } else { return .card(segments[mid].image, segments[mid].lines) }
         }
         return .scene
     }
@@ -127,7 +139,11 @@ final class TitleCards {
 
     private func finish(_ candidate: Candidate, step: Double) {
         // Every kept frame read carefully; each line takes the reading most frames agree on.
-        let readings = candidate.frames.map { Self.read($0) }
+        // Read at three times the size (much better on these small old frames: "Presents", "By arrangement with",
+        // "Gladys" came through only enlarged), and the first kept frame is skipped when there are others — a card
+        // fading in gave "THEOST VORLD".
+        let usable = candidate.frames.count > 1 ? Array(candidate.frames.dropFirst()) : candidate.frames
+        let readings = usable.map { Self.read($0, enlarged: true) }
         guard let best = readings.indices.max(by: { Self.letters(readings[$0]) < Self.letters(readings[$1]) }),
               Self.isCard(readings[best]) else { return }
         let lines = readings[best].map { line -> Line in
@@ -143,21 +159,21 @@ final class TitleCards {
             let text = votes[line.text] == top ? line.text : votes.first { $0.value == top }?.key ?? line.text
             return Line(text: text, box: line.box)
         }
-        let frame = candidate.frames[best]
+        let frame = usable[best]
         let words = lines.map(\.text).joined(separator: " ")
-        let image = Self.redraw(frame, lines) ?? CIImage(cvPixelBuffer: frame)
+        let (image, drawn) = Self.redraw(frame, lines) ?? (CIImage(cvPixelBuffer: frame), [])
         // Ends half way to the next look, which wasn't this card.
         let end = candidate.end + step / 2
         // A card fading in looks like several cards with the same words: one card, the later (brighter) picture.
         if let last = segments.last, candidate.start - last.end < step * 1.5, Self.sameWords(last.words, words) {
-            segments[segments.count - 1] = Segment(start: last.start, end: end, image: image, words: words, speech: last.speech)
+            segments[segments.count - 1] = Segment(start: last.start, end: end, image: image, lines: drawn, words: words, speech: last.speech)
             return
         }
         // The movie's title is its first card, near the start, and never a card in quote marks (a clip from the middle
         // starts on dialogue — the build-17 test took "As we swung the cage…" for the title).
         let quoted = words.contains("\u{201C}") || words.contains("\"") || words.hasPrefix("*") || words.hasPrefix("'")
         let credits = Self.isCredits(words, first: segments.isEmpty && candidate.start < 120 && !quoted)
-        segments.append(Segment(start: max(0, candidate.start), end: end, image: image, words: words,
+        segments.append(Segment(start: max(0, candidate.start), end: end, image: image, lines: drawn, words: words,
                                 speech: credits ? nil : Self.speech(words)))
     }
 
@@ -169,11 +185,13 @@ final class TitleCards {
         let box: CGRect
     }
 
-    private static func read(_ frame: CVPixelBuffer) -> [Line] {
+    private static func read(_ frame: CVPixelBuffer, enlarged: Bool = false) -> [Line] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        guard (try? VNImageRequestHandler(cvPixelBuffer: frame).perform([request])) != nil else { return [] }
+        var image = CIImage(cvPixelBuffer: frame)
+        if enlarged { image = image.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 3.0, kCIInputAspectRatioKey: 1.0]) }
+        guard (try? VNImageRequestHandler(ciImage: image).perform([request])) != nil else { return [] }
         return (request.results ?? []).compactMap { observation in
             observation.topCandidates(1).first.map { Line(text: clean($0.string), box: observation.boundingBox) }
         }
@@ -277,7 +295,7 @@ final class TitleCards {
 
     /// The card with its letters covered and drawn again sharp, in their own color. Nil when letters and card can't be
     /// told apart anywhere.
-    private static func redraw(_ frame: CVPixelBuffer, _ lines: [Line]) -> CIImage? {
+    private static func redraw(_ frame: CVPixelBuffer, _ lines: [Line]) -> (CIImage, [CardLine])? {
         CVPixelBufferLockBaseAddress(frame, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
         guard let source = CVPixelBufferGetBaseAddress(frame)?.assumingMemoryBound(to: UInt8.self) else { return nil }
@@ -366,13 +384,50 @@ final class TitleCards {
         let texts = plans.map { quotes($0.text) }
         let fits = zip(plans, texts).map { fit($1, in: $0.rect) }
         let size = fits.sorted()[fits.count / 2]
-        for ((plan, text), fitted) in zip(zip(plans, texts), fits) {
-            // CoreGraphics counts from the bottom; the plan counts from the top.
-            let box = CGRect(x: plan.rect.minX, y: Double(h) - plan.rect.maxY, width: plan.rect.width, height: plan.rect.height)
-            draw(text, in: box, size: min(size, fitted), color: plan.color, context: context)
-        }
+        let drawn = zip(zip(plans, texts), fits).map { CardLine(text: $0.1, rect: $0.0.rect, size: min(size, $1), color: $0.0.color) }
         guard let image = context.makeImage() else { return nil }
-        return CIImage(cgImage: image)
+        return (CIImage(cgImage: image), drawn)
+    }
+
+    /// Draws a card's words onto the finished frame `out` (BGRA). `place` takes a point on the original frame (pixels,
+    /// top-left) to the same point on the finished one. If the words would run past the top or bottom (Anamorphic's
+    /// zoom trims a little there), the whole block is drawn smaller and closer together so every line stays in view.
+    static func drawLines(_ lines: [CardLine], into out: CVPixelBuffer, place: (CGPoint) -> CGPoint) {
+        guard !lines.isEmpty else { return }
+        CVPixelBufferLockBaseAddress(out, [])
+        defer { CVPixelBufferUnlockBaseAddress(out, []) }
+        let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
+        guard let context = CGContext(data: CVPixelBufferGetBaseAddress(out), width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: CVPixelBufferGetBytesPerRow(out), space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return }
+        context.setShouldAntialias(true)
+        context.setShouldSmoothFonts(true)
+        let centers = lines.map { place(CGPoint(x: $0.rect.midX, y: $0.rect.midY)) }
+        let tops = zip(lines, centers).map { $1.y - $0.size * 0.7 }, bottoms = zip(lines, centers).map { $1.y + $0.size * 0.7 }
+        let margin = Double(h) * 0.04
+        let low = tops.min() ?? 0, high = bottoms.max() ?? Double(h)
+        let room = Double(h) - 2 * margin
+        let squeeze = min(1, room / max(high - low, 1))
+        let middle = (low + high) / 2
+        for (line, center) in zip(lines, centers) {
+            var y = Double(h) / 2 + (center.y - middle) * squeeze
+            if squeeze == 1 { y = min(max(center.y, margin + line.size * 0.7), Double(h) - margin - line.size * 0.7) }
+            let font = CTFontCreateWithName(fontName, line.size * squeeze, nil)
+            var drawn = Self.line(line.text, font: font, color: line.color)
+            var width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
+            // Never wider than the frame.
+            if width > Double(w) * 0.94 {
+                let smaller = CTFontCreateWithName(fontName, line.size * squeeze * Double(w) * 0.94 / width, nil)
+                drawn = Self.line(line.text, font: smaller, color: line.color)
+                width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
+            }
+            let x = min(max(center.x - width / 2, Double(w) * 0.03), Double(w) * 0.97 - width)
+            let cap = CTFontGetCapHeight(font)
+            // CoreGraphics counts from the bottom.
+            context.textPosition = CGPoint(x: x, y: Double(h) - y - cap / 2)
+            CTLineDraw(drawn, context)
+        }
     }
 
     /// Opening and closing quote marks, which the reader often takes for asterisks on these old cards.

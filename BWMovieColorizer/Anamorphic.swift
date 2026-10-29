@@ -78,6 +78,18 @@ struct Anamorphic {
         self.frac = frac
     }
 
+    /// Where a point on the original frame (pixels, top-left) lands on the reshaped picture — for drawing a card's words
+    /// after the reshape.
+    func place(_ p: CGPoint) -> CGPoint {
+        // The output columns run left to right through the source in order: find the one nearest this source column.
+        var lo = 0, hi = outWidth - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if Double(left[mid]) + Double(frac[mid]) < p.x { lo = mid + 1 } else { hi = mid }
+        }
+        return CGPoint(x: Double(lo), y: p.y - Double(top))
+    }
+
     /// The reshaped picture of `frame` (BGRA, full source size) into `output` (BGRA, outWidth × outHeight).
     func apply(_ frame: CVPixelBuffer, into output: CVPixelBuffer) {
         CVPixelBufferLockBaseAddress(frame, .readOnly)

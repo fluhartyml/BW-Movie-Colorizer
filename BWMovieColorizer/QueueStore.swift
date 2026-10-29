@@ -191,7 +191,13 @@ final class QueueStore {
     func grantFolder(_ folder: URL, for item: QueueItem) {
         let scoped = folder.startAccessingSecurityScopedResource()
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
-        guard let mark = Bookmarks.make(folder), let i = index(of: item) else { return }
+        guard let i = index(of: item) else { return }
+        // REM: Never fail silently here — a pick that does nothing is what he hit on build 8.
+        guard let mark = Bookmarks.make(folder) else {
+            items[i].message = "That folder couldn't be used. Choose Folder… again, or pick another folder."
+            save()
+            return
+        }
         items[i].folderBookmark = mark
         items[i].status = .saving
         save()

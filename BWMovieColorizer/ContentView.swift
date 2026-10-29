@@ -25,6 +25,7 @@ struct ContentView: View {
     @AppStorage("reframeOn") private var reframeOn = false
     @State private var picking = false
     @State private var folderFor: QueueItem?
+    @State private var choosingFolder = false
     @State private var showAbout = false
     /// The movie whose color sliders are open.
     @State private var adjusting: UUID?
@@ -38,7 +39,9 @@ struct ContentView: View {
                         toggles
                         if queue.isRunning || queue.current != nil { WorkingStatus() }
                         controls
-                        QueueList(folderFor: $folderFor, adjusting: $adjusting)
+                        QueueList(folderFor: Binding(get: { folderFor },
+                                                     set: { folderFor = $0; if $0 != nil { choosingFolder = true } }),
+                                  adjusting: $adjusting)
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity)
@@ -62,8 +65,10 @@ struct ContentView: View {
                 if added.count == 1 { adjusting = added[0] }
             }
         }
-        .fileImporter(isPresented: Binding(get: { folderFor != nil }, set: { if !$0 { folderFor = nil } }),
-                      allowedContentTypes: [.folder]) { result in
+        // REM: The panel's own "closed" signal arrives BEFORE its result, so folderFor must not be the
+        // isPresented flag — clearing it on close threw his pick away (build 8: "i click it and it closes
+        // and nothing happens"). The flag is its own state; folderFor is cleared only after the result.
+        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result, let item = folderFor { queue.grantFolder(url, for: item) }
             folderFor = nil
         }

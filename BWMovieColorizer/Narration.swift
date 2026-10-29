@@ -64,7 +64,8 @@ enum Narration {
 
     /// Holds the synthesizer alive while it writes.
     private final class Speaker: @unchecked Sendable {
-        let synthesizer = AVSpeechSynthesizer()
+        /// Made on the main thread, where it is used — one made on a background thread never answered (build-17 test).
+        var synthesizer: AVSpeechSynthesizer?
         var samples: [Float] = []
         var converter: AVAudioConverter?
     }
@@ -76,12 +77,23 @@ enum Narration {
         utterance.voice = voice
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.92
         return await withCheckedContinuation { continuation in
+            // The speech engine hands its sound over on the main thread; it is started there, and given up on after a
+            // minute so a stuck engine can't hold the finished movie forever (build-13 test: it never answered).
+            let once = NSLock()
             var finished = false
-            speaker.synthesizer.write(utterance) { buffer in
+            func end(_ result: [Float]?) {
+                once.lock(); defer { once.unlock() }
                 guard !finished else { return }
+                finished = true
+                continuation.resume(returning: result)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { end(speaker.samples.isEmpty ? nil : speaker.samples) }
+            DispatchQueue.main.async {
+              let synthesizer = AVSpeechSynthesizer()
+              speaker.synthesizer = synthesizer
+              synthesizer.write(utterance) { buffer in
                 guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else {
-                    finished = true
-                    continuation.resume(returning: speaker.samples)
+                    end(speaker.samples)
                     return
                 }
                 if speaker.converter == nil { speaker.converter = AVAudioConverter(from: pcm.format, to: target) }
@@ -98,6 +110,7 @@ enum Narration {
                 if let data = converted.floatChannelData?[0] {
                     speaker.samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(converted.frameLength)))
                 }
+              }
             }
         }
     }

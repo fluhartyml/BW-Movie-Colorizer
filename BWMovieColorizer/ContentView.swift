@@ -213,7 +213,10 @@ private struct WorkingStatus: View {
                 }
                 .font(.appHeadline)
                 if let current = queue.current { Text(current.name).font(.appDetail).foregroundStyle(.secondary).lineLimit(2) }
-                if queue.totalFrames > 0 {
+                if let scanning = queue.scanning {
+                    // Before colorizing, the movie is read once for its title cards (TitleCards.scan).
+                    Text("Reading the title cards · \(Int(scanning * 100))%").font(.appDetail).monospacedDigit()
+                } else if queue.totalFrames > 0 {
                     // REM  HIS CATCH, 2026-10-28: a 68-minute film sat at "0%" for minutes and looked frozen. The frame count
                     // REM  moves with every frame, and the time left comes from the pace so far (progress_must_prove_it_is_alive).
                     Text(frameLine).font(.appDetail).monospacedDigit()

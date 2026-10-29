@@ -31,6 +31,8 @@ struct JobProgress {
     /// The newest finished frame and the same frame as it came in, for Preview — only made while Preview is on.
     var colorized: CGImage?
     var original: CGImage?
+    /// While the title cards are read before colorizing: how far through the movie (0…1).
+    var scanning: Double?
 }
 
 /// One finished piece of the new picture, in the work folder.
@@ -162,6 +164,15 @@ final class MovieJob {
             shape = await Anamorphic.plan(for: asset, width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio,
                                           target: widescreen ? 16.0 / 9 : 4.0 / 3)
         }
+        // Title cards: the whole movie is read once, before any colorizing (TitleCards.scan).
+        var cards: TitleCards?
+        if titleCards {
+            let duration = info.duration
+            cards = try TitleCards.scan(asset, track: track, fps: info.fps, duration: duration,
+                                        progress: { [weak self] f in self?.onProgress(JobProgress(fraction: 0, scanning: f)) },
+                                        cancelled: { [weak self] in self?.isCancelled ?? true })
+            spoken = cards?.spoken ?? []
+        }
         let reframer = reframe && widescreen == nil ? Reframer(width: info.width, height: info.height, pixelAspect: info.pixelAspect.ratio, startTop: cropTop) : nil
 
         while true {
@@ -171,7 +182,8 @@ final class MovieJob {
             if isCancelled { throw JobError.stopped }
             let end = min(info.duration, start + pieceLength)
             let file = "piece-\(UUID().uuidString).mov"
-            let made = try writePiece(info, from: start, to: end, file: file, reframer: reframer, shape: shape, colorizer: colorizer)
+            let made = try writePiece(info, from: start, to: end, file: file, reframer: reframer, shape: shape, cards: cards,
+                                      colorizer: colorizer)
             cropTop = reframer?.currentTop
             if let made {
                 pieces.append(made)
@@ -192,7 +204,7 @@ final class MovieJob {
 
     /// One piece: frames from `start` up to `end`. Returns nil if stopped before any frame was written.
     private func writePiece(_ info: Source, from start: Double, to end: Double, file: String, reframer: Reframer?,
-                            shape: Anamorphic?, colorizer: Colorizer) throws -> Piece? {
+                            shape: Anamorphic?, cards: TitleCards?, colorizer: Colorizer) throws -> Piece? {
         let url = workFolder.appendingPathComponent(file)
         let outWidth = shape?.outWidth ?? info.width
         let outHeight = shape?.outHeight ?? reframer?.cropHeight ?? info.height
@@ -242,8 +254,6 @@ final class MovieJob {
                                 [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary, &full)
             guard full != nil else { throw JobError.writeFailed("no picture buffer") }
         }
-        let cards = titleCards ? TitleCards(fps: info.fps, spoken: spoken) : nil
-        defer { if let cards { cards.finish(); spoken = cards.spoken } }
         let totalFrames = max(1, Int((info.duration * info.fps).rounded()))
         // Every frame read, in order; frames are written once the 3 after them are in.
         var window: [Pending] = []
@@ -266,7 +276,7 @@ final class MovieJob {
                 guard let out else { throw JobError.writeFailed("no picture buffer") }
                 let top = reframer?.cropTop(for: item.frame) ?? 0
                 let target = full ?? out
-                if case .card(let card) = cards?.look(item.frame, at: item.time.seconds) ?? .scene {
+                if case .card(let card) = cards?.look(at: item.time.seconds) ?? .scene {
                     // A title card: its own color, never the model's — the rows the crop keeps, top row first.
                     let h = card.extent.height, outH = CGFloat(CVPixelBufferGetHeight(target))
                     let shown = card.cropped(to: CGRect(x: 0, y: h - CGFloat(top) - outH, width: card.extent.width, height: outH))

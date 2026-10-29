@@ -70,6 +70,8 @@ final class QueueStore {
     private(set) var items: [QueueItem] = []
     private(set) var progress: Double = 0
     private(set) var framesDone = 0
+    /// While a movie's title cards are being read before colorizing: how far through (0…1).
+    private(set) var scanning: Double?
     private(set) var totalFrames = 0
     /// Recent (time, frame) readings — the time left comes from the last minute's pace, not from the start, which
     /// included loading the model. His catch, 2026-10-28: the screen said 12½ hours when the measured pace meant 6½.
@@ -300,6 +302,7 @@ final class QueueStore {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    self.scanning = update.scanning
                     self.progress = update.fraction
                     self.framesDone = update.framesDone
                     self.totalFrames = update.totalFrames

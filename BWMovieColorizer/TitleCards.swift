@@ -9,14 +9,20 @@
 // REM    film before they recorded voices" — Narration.swift speaks them; a British MALE voice (his standing rule: male only).
 // REM  · "redo the title cards using a black background and the same text color but redid the text so it would look crisp"
 // REM  · "cant it import the art like it were clipart?" — only the LETTERS are covered and redrawn; the art stays.
-// REM  · "the credits dont need narration though" — credit cards are redrawn but never spoken.
+// REM  · "i want it to redraw ALL cards credits and dialog cards, i just dont want it to read credits or the movie title
+// REM    alloud" — every card is redrawn; credits and the title card are never spoken.
 // REM  A card is never colorized: it keeps the original's own color (no more purple cards).
-// REM  A card the reader isn't sure of (hand lettering, a bad print) is kept exactly as the original — a wrong word
-// REM  drawn sharp is worse than a right word drawn blurry.
-// REM  A card holds still for seconds, so it is read ONCE and the same redrawn picture is used for every frame it is
-// REM  on screen — steadier than the film itself. Checked about 5 times a second, not every frame (Vision costs time).
+// REM  HOW, after the build-13/16 tests on The Lost World:
+// REM  · The movie is SCANNED ONCE before colorizing (about twice a second, careful reading). Measured on its cards: the
+// REM    quick reader saw NOTHING on the title card or the cast list; the careful one read them nearly right.
+// REM  · Each card is read on up to five of its frames and every line takes the reading most frames agree on. The
+// REM    reader's own confidence is no guide — it was "100% sure" of "Mr. Levis Stone" and "Miss Margaret MeWach".
+// REM  · One redrawn picture per card, used for every frame it is on screen — steadier than the film itself.
+// REM  · Behind the old letters the card's own texture is filled in from either side, not a flat dark block.
+// REM  · The ink color is taken from the letters' bodies (bright, still colored), lifted to the brightness of their cores.
 //
 
+import AVFoundation
 import CoreGraphics
 import CoreImage
 import CoreText
@@ -35,160 +41,232 @@ final class TitleCards {
     enum Look {
         /// Not a card — colorize as usual.
         case scene
-        /// A card shown as the new picture: redrawn, or the original as it was.
+        /// A card shown as the new picture.
         case card(CIImage)
     }
 
-    private struct Card {
-        /// A tiny gray copy of the card, to tell "still the same card" without reading it again.
-        let thumb: [Float]
-        let image: CIImage
-        let speech: String?
-        let start: Double
+    private struct Segment {
+        var start: Double
         var end: Double
+        let image: CIImage
+        let words: String
+        let speech: String?
     }
 
-    /// Cards to be read aloud, in film order.
-    private(set) var spoken: [SpokenCard]
-    private let checkEvery: Int
-    /// Frames since the last look for words — starts due, so the first frame is checked.
-    private var sinceCheck: Int
-    private var current: Card?
+    private var segments: [Segment] = []
 
-    init(fps: Double, spoken: [SpokenCard] = []) {
-        checkEvery = max(1, Int((fps / 5).rounded()))
-        sinceCheck = checkEvery
-        self.spoken = spoken
+    /// The cards to read aloud, in film order.
+    var spoken: [SpokenCard] {
+        segments.compactMap { s in s.speech.map { SpokenCard(start: s.start, end: s.end, text: $0) } }
     }
 
-    /// What frame `frame` at `seconds` should look like.
-    func look(_ frame: CVPixelBuffer, at seconds: Double) -> Look {
-        sinceCheck += 1
-        if sinceCheck >= checkEvery {
-            sinceCheck = 0
-            check(frame, at: seconds)
+    /// What the frame at `seconds` should look like.
+    func look(at seconds: Double) -> Look {
+        var lo = 0, hi = segments.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if seconds < segments[mid].start { hi = mid - 1 } else if seconds > segments[mid].end { lo = mid + 1 } else { return .card(segments[mid].image) }
         }
-        guard var card = current else { return .scene }
-        card.end = seconds
-        current = card
-        return .card(card.image)
+        return .scene
     }
 
-    /// Closes the card on screen, if any — called at the end of a piece's frames and of the film.
-    func finish() {
-        close()
+    // MARK: Scanning the movie
+
+    private struct Candidate {
+        var start: Double
+        var end: Double
+        var thumb: [Float]
+        var frames: [CVPixelBuffer]
+        var lastKept: Double
+    }
+
+    /// Reads the whole movie once and prepares every card. `progress` gets 0…1; `cancelled` is asked as it goes.
+    static func scan(_ asset: AVURLAsset, track: AVAssetTrack, fps: Double, duration: Double,
+                     progress: (Double) -> Void, cancelled: () -> Bool) throws -> TitleCards {
+        let cards = TitleCards()
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        reader.add(output)
+        guard reader.startReading() else { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
+        defer { reader.cancelReading() }
+
+        let every = max(1, Int((fps / 2).rounded()))   // about two looks a second
+        let step = Double(every) / fps
+        var index = 0
+        var candidate: Candidate?
+        var lastLook = -step
+        while let sample = output.copyNextSampleBuffer() {
+            defer { index += 1 }
+            guard index % every == 0, let frame = CMSampleBufferGetImageBuffer(sample) else { continue }
+            if cancelled() { throw JobError.stopped }
+            let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if index % (every * 20) == 0 { progress(min(1, t / max(duration, 0.001))) }
+            autoreleasepool {
+                let thumb = Self.thumbnail(frame)
+                if var c = candidate, Self.same(c.thumb, thumb) {
+                    // Still the same card.
+                    c.end = t; c.thumb = thumb
+                    if c.frames.count < 5 && t - c.lastKept >= 0.6, let copy = Self.copy(frame) { c.frames.append(copy); c.lastKept = t }
+                    candidate = c
+                } else {
+                    if let c = candidate { cards.finish(c, step: step) }
+                    candidate = nil
+                    if Self.isCard(Self.read(frame)), let copy = Self.copy(frame) {
+                        // Starts half way back to the last look, which wasn't this card.
+                        candidate = Candidate(start: (lastLook + t) / 2, end: t, thumb: thumb, frames: [copy], lastKept: t)
+                    }
+                }
+            }
+            lastLook = t
+        }
+        if reader.status == .failed { throw JobError.unreadable(reader.error?.localizedDescription ?? "unknown") }
+        if let c = candidate { cards.finish(c, step: step) }
+        progress(1)
+        return cards
+    }
+
+    private func finish(_ candidate: Candidate, step: Double) {
+        // Every kept frame read carefully; each line takes the reading most frames agree on.
+        let readings = candidate.frames.map { Self.read($0) }
+        guard let best = readings.indices.max(by: { Self.letters(readings[$0]) < Self.letters(readings[$1]) }),
+              Self.isCard(readings[best]) else { return }
+        let lines = readings[best].map { line -> Line in
+            var votes: [String: Int] = [:]
+            for reading in readings {
+                if let match = reading.min(by: { Self.distance($0.box, line.box) < Self.distance($1.box, line.box) }),
+                   Self.distance(match.box, line.box) < line.box.height * 0.6 {
+                    votes[match.text, default: 0] += 1
+                }
+            }
+            // Most votes wins; a tie goes to the best frame's own reading.
+            let top = votes.values.max() ?? 0
+            let text = votes[line.text] == top ? line.text : votes.first { $0.value == top }?.key ?? line.text
+            return Line(text: text, box: line.box)
+        }
+        let frame = candidate.frames[best]
+        let words = lines.map(\.text).joined(separator: " ")
+        let image = Self.redraw(frame, lines) ?? CIImage(cvPixelBuffer: frame)
+        // Ends half way to the next look, which wasn't this card.
+        let end = candidate.end + step / 2
+        // A card fading in looks like several cards with the same words: one card, the later (brighter) picture.
+        if let last = segments.last, candidate.start - last.end < step * 1.5, Self.sameWords(last.words, words) {
+            segments[segments.count - 1] = Segment(start: last.start, end: end, image: image, words: words, speech: last.speech)
+            return
+        }
+        // The movie's title is its first card, near the start, and never a card in quote marks (a clip from the middle
+        // starts on dialogue — the build-17 test took "As we swung the cage…" for the title).
+        let quoted = words.contains("\u{201C}") || words.contains("\"") || words.hasPrefix("*") || words.hasPrefix("'")
+        let credits = Self.isCredits(words, first: segments.isEmpty && candidate.start < 120 && !quoted)
+        segments.append(Segment(start: max(0, candidate.start), end: end, image: image, words: words,
+                                speech: credits ? nil : Self.speech(words)))
     }
 
     // MARK: Reading
 
-    private func check(_ frame: CVPixelBuffer, at seconds: Double) {
-        let thumb = Self.thumbnail(frame)
-        // Still the same card: the picture hasn't changed. Reading it again could give a different layout (build-12 test:
-        // one card was redrawn five different ways while it was on screen).
-        if let current, Self.difference(current.thumb, thumb) < 0.04 { return }
-        let lines = Self.read(frame, level: .fast)
-        guard Self.isCard(lines) else { close(); return }
-        close()
-        // A new card: read it carefully once, and redraw it.
-        let careful = Self.read(frame, level: .accurate)
-        let text = careful.map(\.text).joined(separator: " ")
-        let credits = Self.isCredits(careful)
-        let image = Self.redraw(frame, careful, strict: credits) ?? CIImage(cvPixelBuffer: frame)
-        current = Card(thumb: thumb, image: image, speech: credits ? nil : Self.speech(text), start: seconds, end: seconds)
-    }
-
-    private func close() {
-        guard let card = current else { return }
-        current = nil
-        guard let speech = card.speech, !speech.isEmpty else { return }
-        // A card cut across two pieces is one card.
-        if let last = spoken.last, last.text == speech, card.start - last.end < 0.5 {
-            spoken[spoken.count - 1].end = card.end
-        } else {
-            spoken.append(SpokenCard(start: card.start, end: card.end, text: speech))
-        }
-    }
-
     private struct Line {
         let text: String
-        let confidence: Float
         /// In Vision's 0…1 space, origin bottom left.
         let box: CGRect
     }
 
-    private static func read(_ frame: CVPixelBuffer, level: VNRequestTextRecognitionLevel) -> [Line] {
+    private static func read(_ frame: CVPixelBuffer) -> [Line] {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = level
-        request.usesLanguageCorrection = level == .accurate
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
         guard (try? VNImageRequestHandler(cvPixelBuffer: frame).perform([request])) != nil else { return [] }
         return (request.results ?? []).compactMap { observation in
-            guard let best = observation.topCandidates(1).first else { return nil }
-            return Line(text: best.string, confidence: best.confidence, box: observation.boundingBox)
+            observation.topCandidates(1).first.map { Line(text: $0.string, box: observation.boundingBox) }
         }
     }
 
-    /// The frame as 32 × 24 gray levels, 0…1.
-    private static func thumbnail(_ frame: CVPixelBuffer) -> [Float] {
-        CVPixelBufferLockBaseAddress(frame, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(frame)?.assumingMemoryBound(to: UInt8.self) else { return [] }
-        let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame), row = CVPixelBufferGetBytesPerRow(frame)
-        var out: [Float] = []
-        for ty in 0..<24 {
-            for tx in 0..<32 {
-                let p = base + (ty * h / 24) * row + (tx * w / 32) * 4
-                out.append((Float(p[0]) * 0.0722 + Float(p[1]) * 0.7152 + Float(p[2]) * 0.2126) / 255)
-            }
-        }
-        return out
-    }
+    private static func letters(_ lines: [Line]) -> Int { lines.reduce(0) { $0 + $1.text.filter(\.isLetter).count } }
 
-    private static func difference(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count, !a.isEmpty else { return 1 }
-        return zip(a, b).reduce(0) { $0 + abs($1.0 - $1.1) } / Float(a.count)
-    }
-
-    /// A card is mostly words: a dozen letters or more, read with some confidence, covering a fair share of the frame.
-    /// A shop sign in a scene has a few words in a small corner.
+    /// A card is mostly words: a dozen letters or more, spread over a fair share of the frame. A shop sign in a scene is
+    /// a few words in a corner.
     private static func isCard(_ lines: [Line]) -> Bool {
-        let sure = lines.filter { $0.confidence >= 0.3 }
-        let letters = sure.reduce(0) { $0 + $1.text.filter(\.isLetter).count }
-        guard letters >= 12 else { return false }
-        let covered = sure.reduce(CGRect.null) { $0.union($1.box) }
+        guard letters(lines) >= 12 else { return false }
+        let covered = lines.reduce(CGRect.null) { $0.union($1.box) }
         return covered.width * covered.height >= 0.12
     }
 
-    /// Credits: a cast list, the studio, "presents", dotted leaders between names.
-    private static func isCredits(_ lines: [Line]) -> Bool {
-        let text = lines.map(\.text).joined(separator: " ").lowercased()
-        if text.contains("....") || text.contains("…") { return true }
-        let marks = ["cast", "presents", "pictures", "inc.", "copyright", "arrangement", "directed", "photograph",
-                     "production", "produced", "scenario", "screen play", "titles by", "art direction", "the end"]
-        return marks.contains { text.contains($0) }
+    private static func distance(_ a: CGRect, _ b: CGRect) -> CGFloat { hypot(a.midX - b.midX, a.midY - b.midY) }
+
+    private static func sameWords(_ a: String, _ b: String) -> Bool {
+        func set(_ s: String) -> Set<Substring> { Set(s.lowercased().split { !$0.isLetter }.filter { $0.count > 2 }) }
+        let x = set(a), y = set(b)
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        return Double(x.intersection(y).count) / Double(x.union(y).count) >= 0.5
     }
 
-    /// The words as they should be spoken: quote marks and dashes become pauses.
+    /// Credits and the movie's own title card — never read aloud. The first card of the film is taken as its title.
+    private static func isCredits(_ text: String, first: Bool) -> Bool {
+        if first { return true }
+        let t = text.lowercased()
+        if t.contains("....") || t.contains("…") { return true }
+        let marks = ["cast", "presents", "pictures", "inc.", "copyright", "arrangement", "directed", "photograph",
+                     "production", "produced", "scenario", "screen play", "titles by", "art direction", "the end"]
+        return marks.contains { t.contains($0) }
+    }
+
+    /// The words as they should be spoken: quote marks gone, dashes become pauses.
     private static func speech(_ text: String) -> String {
         var s = text
         for mark in ["\u{201C}", "\u{201D}", "\"", "`", "\u{00B4}", "*"] { s = s.replacingOccurrences(of: mark, with: "") }
         // Single quotes go too, but not an apostrophe inside a word ("It's").
         s = s.replacingOccurrences(of: "[\u{2018}\u{2019}]", with: "'", options: .regularExpression)
         s = s.replacingOccurrences(of: "(?<![A-Za-z])'|'(?![A-Za-z])", with: "", options: .regularExpression)
-        for dash in ["— —", "--", "—", "–"] { s = s.replacingOccurrences(of: dash, with: ", ") }
+        for dash in ["— —", "- -", "--", "—", "–"] { s = s.replacingOccurrences(of: dash, with: ", ") }
+        s = s.replacingOccurrences(of: "(?<=[a-z])-(?=\\s|$)", with: ",", options: .regularExpression)
         s = s.replacingOccurrences(of: " ,", with: ",")
         while s.contains(",,") { s = s.replacingOccurrences(of: ",,", with: ",") }
         while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
         return s.trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
     }
 
+    // MARK: Frames
+
+    private static func copy(_ frame: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame)
+        var out: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, nil, &out)
+        guard let out else { return nil }
+        CVPixelBufferLockBaseAddress(frame, .readOnly); CVPixelBufferLockBaseAddress(out, [])
+        defer { CVPixelBufferUnlockBaseAddress(out, []); CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let s = CVPixelBufferGetBaseAddress(frame), let d = CVPixelBufferGetBaseAddress(out) else { return nil }
+        let sr = CVPixelBufferGetBytesPerRow(frame), dr = CVPixelBufferGetBytesPerRow(out)
+        for y in 0..<h { memcpy(d + y * dr, s + y * sr, w * 4) }
+        return out
+    }
+
+    /// The frame as 64 × 48 gray levels, 0…1.
+    private static func thumbnail(_ frame: CVPixelBuffer) -> [Float] {
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(frame)?.assumingMemoryBound(to: UInt8.self) else { return [] }
+        let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame), row = CVPixelBufferGetBytesPerRow(frame)
+        var out: [Float] = []
+        for ty in 0..<48 {
+            for tx in 0..<64 {
+                let p = base + (ty * h / 48) * row + (tx * w / 64) * 4
+                out.append((Float(p[0]) * 0.0722 + Float(p[1]) * 0.7152 + Float(p[2]) * 0.2126) / 255)
+            }
+        }
+        return out
+    }
+
+    /// Still the same picture: hardly any patch of it changed. Not an average over the whole frame — a dark scene and a
+    /// dark card average out nearly alike (build 16 held a card over the man on the telephone for that reason).
+    private static func same(_ a: [Float], _ b: [Float]) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return false }
+        let changed = zip(a, b).filter { abs($0 - $1) > 0.06 }.count
+        return Double(changed) / Double(a.count) < 0.03
+    }
+
     // MARK: Redrawing
 
-    /// The card with its letters covered and drawn again sharp, in their own color. Nil when the reading isn't sure enough.
-    private static func redraw(_ frame: CVPixelBuffer, _ lines: [Line], strict: Bool) -> CIImage? {
-        let floor: Float = strict ? 0.8 : 0.5
-        guard !lines.isEmpty, lines.allSatisfy({ $0.confidence >= floor }),
-              lines.reduce(0, { $0 + $1.text.filter(\.isLetter).count }) >= 12 else { return nil }
-
+    /// The card with its letters covered and drawn again sharp, in their own color. Nil when letters and card can't be
+    /// told apart anywhere.
+    private static func redraw(_ frame: CVPixelBuffer, _ lines: [Line]) -> CIImage? {
         CVPixelBufferLockBaseAddress(frame, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
         guard let source = CVPixelBufferGetBaseAddress(frame)?.assumingMemoryBound(to: UInt8.self) else { return nil }
@@ -197,10 +275,12 @@ final class TitleCards {
         // A copy of the frame to paint on, top row first (as the pixel buffer is).
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         for y in 0..<h { memcpy(&pixels[y * w * 4], source + y * row, w * 4) }
+        func level(_ i: Int) -> Float { Float(pixels[i]) * 0.0722 + Float(pixels[i + 1]) * 0.7152 + Float(pixels[i + 2]) * 0.2126 }
 
         struct Plan { let text: String; let rect: CGRect; let color: CGColor }
         var plans: [Plan] = []
-        for line in lines {
+        var mask = [Bool](repeating: false, count: w * h)
+        for line in lines where line.text.contains(where: \.isLetter) {
             // Vision's box, in pixels, top-left origin, a little larger so the letters' edges are inside it.
             let pad = line.box.height * Double(h) * 0.2
             let rect = CGRect(x: line.box.minX * Double(w) - pad, y: (1 - line.box.maxY) * Double(h) - pad,
@@ -211,37 +291,32 @@ final class TitleCards {
             // Brightness of every pixel in the box: the letters are the bright ones, the card behind them the dark ones.
             var levels: [(Float, Int)] = []
             for y in Int(rect.minY)..<Int(rect.maxY) {
-                for x in Int(rect.minX)..<Int(rect.maxX) {
-                    let i = (y * w + x) * 4
-                    levels.append((Float(pixels[i]) * 0.0722 + Float(pixels[i + 1]) * 0.7152 + Float(pixels[i + 2]) * 0.2126, i))
-                }
+                for x in Int(rect.minX)..<Int(rect.maxX) { let i = (y * w + x) * 4; levels.append((level(i), i)) }
             }
             levels.sort { $0.0 < $1.0 }
-            // The ink is the brightest few pixels — the letters' cores, not their soft edges (build 12 drew them too dim).
-            let dark = levels.prefix(max(1, levels.count * 3 / 10)), bright = levels.suffix(max(1, levels.count / 25))
+            let n = levels.count
             func mean(_ part: ArraySlice<(Float, Int)>) -> (b: Float, g: Float, r: Float, level: Float) {
                 var b: Float = 0, g: Float = 0, r: Float = 0, l: Float = 0
-                for (level, i) in part { b += Float(pixels[i]); g += Float(pixels[i + 1]); r += Float(pixels[i + 2]); l += level }
-                let n = Float(part.count)
-                return (b / n, g / n, r / n, l / n)
+                for (lv, i) in part { b += Float(pixels[i]); g += Float(pixels[i + 1]); r += Float(pixels[i + 2]); l += lv }
+                let c = Float(max(1, part.count))
+                return (b / c, g / c, r / c, l / c)
             }
-            let back = mean(dark), ink = mean(bright)
-            // Not enough difference between letters and card to tell them apart — leave the whole card as it is.
-            guard ink.level - back.level > 40 else { return nil }
+            let back = mean(levels.prefix(max(1, n * 3 / 10)))
+            let core = mean(levels.suffix(max(1, n / 25)))
+            // The letters' bodies hold their color; the very cores are near white. Body color, core brightness.
+            let body = mean(levels[(n * 80 / 100)..<max(n * 80 / 100 + 1, n * 96 / 100)])
+            guard core.level - back.level > 30 else { continue }
+            let lift = min(2, core.level / max(body.level, 1))
+            let ink = (b: min(255, body.b * lift), g: min(255, body.g * lift), r: min(255, body.r * lift))
 
-            // Cover the letters: every pixel nearer the ink than the card, and its neighbours, gets the card's own color.
-            // Low, so the soft glow around each old letter goes too (build 12 left ghosts).
-            let cut = back.level + (ink.level - back.level) * 0.15
-            var mask = Set<Int>()
-            for (level, i) in levels where level > cut { mask.insert(i / 4) }
-            for p in mask {
-                let px = p % w, py = p / w
+            // The letters and their soft glow are marked to be filled in.
+            let cut = back.level + (core.level - back.level) * 0.15
+            for (lv, i) in levels where lv > cut {
+                let p = i / 4, px = p % w, py = p / w
                 for dy in -2...2 {
                     for dx in -2...2 {
                         let x = px + dx, y = py + dy
-                        guard x >= 0, x < w, y >= 0, y < h else { continue }
-                        let i = (y * w + x) * 4
-                        pixels[i] = UInt8(back.b); pixels[i + 1] = UInt8(back.g); pixels[i + 2] = UInt8(back.r)
+                        if x >= 0, x < w, y >= 0, y < h { mask[y * w + x] = true }
                     }
                 }
             }
@@ -250,20 +325,40 @@ final class TitleCards {
         }
         guard !plans.isEmpty else { return nil }
 
-        // The letters, drawn again at full sharpness.
+        // Fill each marked run from the unmarked pixels either side of it — the card's own texture, not a flat block.
+        for y in 0..<h {
+            var x = 0
+            while x < w {
+                guard mask[y * w + x] else { x += 1; continue }
+                var end = x
+                while end < w && mask[y * w + end] { end += 1 }
+                let l = x - 1, r = end
+                for fx in x..<end {
+                    let t: Float = r >= w ? 0 : l < 0 ? 1 : Float(fx - l) / Float(r - l)
+                    for c in 0..<3 {
+                        let a = l >= 0 ? Float(pixels[(y * w + l) * 4 + c]) : Float(pixels[(y * w + min(r, w - 1)) * 4 + c])
+                        let b = r < w ? Float(pixels[(y * w + r) * 4 + c]) : a
+                        pixels[(y * w + fx) * 4 + c] = UInt8(a * (1 - t) + b * t)
+                    }
+                }
+                x = end
+            }
+        }
+
         guard let context = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         context.setShouldAntialias(true)
         context.setShouldSmoothFonts(true)
-        // One size for the whole card, as a title writer would set it — the smallest that fits every line.
+        // One size for the card, as a title writer would set it; a line too long for its place is set a little smaller.
         let texts = plans.map { quotes($0.text) }
-        let size = zip(plans, texts).map { fit($1, in: $0.rect) }.min() ?? 12
-        for (plan, text) in zip(plans, texts) {
+        let fits = zip(plans, texts).map { fit($1, in: $0.rect) }
+        let size = fits.sorted()[fits.count / 2]
+        for ((plan, text), fitted) in zip(zip(plans, texts), fits) {
             // CoreGraphics counts from the bottom; the plan counts from the top.
             let box = CGRect(x: plan.rect.minX, y: Double(h) - plan.rect.maxY, width: plan.rect.width, height: plan.rect.height)
-            draw(text, in: box, size: size, color: plan.color, context: context)
+            draw(text, in: box, size: min(size, fitted), color: plan.color, context: context)
         }
         guard let image = context.makeImage() else { return nil }
         return CIImage(cgImage: image)
@@ -273,18 +368,21 @@ final class TitleCards {
     private static func quotes(_ text: String) -> String {
         var t = text.replacingOccurrences(of: "(^|\\s)[*'\"`]+(?=\\S)", with: "$1\u{201C}", options: .regularExpression)
         t = t.replacingOccurrences(of: "(?<=\\S)[*\"`]+(\\s|$)", with: "\u{201D}$1", options: .regularExpression)
+        // A closing mark set apart at the end of the line ("uproar! *") joins the word before it.
+        t = t.replacingOccurrences(of: "\\s+[*\"`'\u{201D}]+$", with: "\u{201D}", options: .regularExpression)
         return t
     }
 
     private static let fontName = "Futura-Medium" as CFString
 
-    /// The largest size at which `text` fits `box` (top-left pixels): as wide as the original line, never taller.
+    /// The largest size at which `text` fits `box` (pixels): as wide as the original line, and short enough that lines
+    /// never run into each other.
     private static func fit(_ text: String, in box: CGRect) -> CGFloat {
         let font = CTFontCreateWithName(fontName, 100, nil)
         let width = CTLineGetTypographicBounds(line(text, font: font, color: CGColor(gray: 1, alpha: 1)), nil, nil, nil)
         guard width > 0 else { return 12 }
         let capHeight = CTFontGetCapHeight(font) / 100
-        return min(100 * box.width / width, box.height * 0.95 / max(capHeight * 1.35, 0.1))
+        return min(100 * box.width / width, box.height * 0.8 / max(capHeight * 1.35, 0.1))
     }
 
     private static func line(_ text: String, font: CTFont, color: CGColor) -> CTLine {
@@ -300,7 +398,8 @@ final class TitleCards {
         let font = CTFontCreateWithName(fontName, size, nil)
         let drawn = line(text, font: font, color: color)
         let width = CTLineGetTypographicBounds(drawn, nil, nil, nil)
-        context.textPosition = CGPoint(x: box.midX - width / 2, y: box.minY + min(CTFontGetDescent(font), box.height * 0.2))
+        let capHeight = CTFontGetCapHeight(font)
+        context.textPosition = CGPoint(x: box.midX - width / 2, y: box.midY - capHeight / 2)
         CTLineDraw(drawn, context)
     }
 }

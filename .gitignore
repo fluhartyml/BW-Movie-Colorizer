@@ -4,3 +4,7 @@ BWMovieColorizer/DDColor.mlpackage/
 xcuserdata/
 .DS_Store
 build/
+DerivedData/
+*.xcuserstate
+# Screenshots marked "(raw)" show local folder and drive names — blur or crop before adding them.
+Support Figures/*(raw)*
